@@ -1,5 +1,6 @@
 terraform {
-  required_version = ">= 1.6"
+  # 1.11 for write-only attributes, which keep the secrets out of state.
+  required_version = ">= 1.11"
 
   required_providers {
     aws = {
@@ -8,7 +9,7 @@ terraform {
     }
     kubernetes = {
       source  = "hashicorp/kubernetes"
-      version = ">= 2.35, < 3.0"
+      version = ">= 3.0, < 4.0"
     }
   }
 }

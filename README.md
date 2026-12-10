@@ -215,6 +215,8 @@ $(terraform output -raw kubeconfig_command)
 
 # 2. Build and push the host image, tagged with the release version.
 REPO=$(terraform output -raw ecr_repository_url)
+# From WSL with Docker Desktop, run `export DOCKER_CONFIG=$(mktemp -d)` first: the
+# Windows credential helper rejects ECR logins. Delete that folder after the push.
 aws ecr get-login-password --region <region> | docker login --username AWS --password-stdin ${REPO%%/*}
 docker build --platform linux/amd64 --target mcp-host -t $REPO:4.0.0 ../..
 docker push $REPO:4.0.0
@@ -227,22 +229,24 @@ terraform init && terraform apply
 
 Then, in Atlas:
 
-- With `MONGO_AUTH=aws`, map `pod_role_arn` to a database user.
+- With `MONGO_AUTH=aws`, add a database user in Atlas (Database Access, AWS
+  IAM, type IAM Role) for the `pod_role_arn` output, the role ending in
+  `-pod`. Not the `-node` or `-cluster` role: the pods sign in as `-pod`.
 - Add `nat_public_ips` to the IP access list.
 
 Terraform state stores every value, so `env` in `deploy/app/terraform.tfvars`
-refuses keys that look secret. Keep secrets in the `MONGO_CREDS` secret, or
-in a Kubernetes secret built from a file in the git-ignored `config/` folder:
+refuses keys that look secret. The app stack reads the secrets themselves
+(`MONGO_USERNAME`, `MONGO_PASSWORD`, `VOYAGE_API_KEY`, `LLM_PROVIDER_API_KEY`)
+from the repository's `.env`, the same file the Docker flow uses, and writes
+them to the Kubernetes secret `dynamic-mcp` as write-only values that never
+enter state. Change a key in `.env` and apply again; the pods restart with it.
+With `MONGO_CREDS`, keep them in that secret instead.
+
+Check the deployment with the agent token from setup. The public address
+answers `/tools_config` from the memory pod, so name the data domain to check:
 
 ```bash
-kubectl -n dynamic-context create secret generic dynamic-mcp --from-env-file=config/secrets.env
-kubectl -n dynamic-context rollout restart deployment
-```
-
-Check the deployment with the agent token from setup:
-
-```bash
-dynamic-mcp check --host $(terraform output -raw public_url) --token-file .tokens/agent
+dynamic-mcp check --host $(terraform output -raw public_url) --token-file .tokens/agent --domain AirbnbSearch
 ```
 
 The public load balancer accepts only `allowed_cidrs`. Set `certificate_arn`

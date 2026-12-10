@@ -43,19 +43,25 @@ variable "replicas" {
 }
 
 variable "env" {
-  description = "Settings shared by every pod, as in .env, for example MONGO_URL, MONGO_AUTH, MONGO_CREDS, LLM_PROVIDER, LLM_MODEL_ID. Put secret values in the Kubernetes secret named by secret_name instead."
+  description = "Settings shared by every pod, as in .env, for example MONGO_URL, MONGO_AUTH, MONGO_CREDS, LLM_PROVIDER, LLM_MODEL_ID. Secret values come from secrets_file instead."
   type        = map(string)
 
   validation {
     condition     = length([for k in keys(var.env) : k if can(regex("(PASSWORD|API_KEY|SECRET|TOKEN)", upper(k)))]) == 0
-    error_message = "Keys that look secret (PASSWORD, API_KEY, SECRET, TOKEN) go in the Kubernetes secret, not in Terraform state."
+    error_message = "Keys that look secret (PASSWORD, API_KEY, SECRET, TOKEN) go in secrets_file, not in Terraform state."
   }
 }
 
 variable "secret_name" {
-  description = "Kubernetes secret, created with kubectl, whose keys become environment variables (MONGO_PASSWORD, VOYAGE_API_KEY, LLM_PROVIDER_API_KEY). Optional."
+  description = "Kubernetes secret this stack creates from the secret settings in secrets_file."
   type        = string
   default     = "dynamic-mcp"
+}
+
+variable "secrets_file" {
+  description = "The .env file holding MONGO_USERNAME, MONGO_PASSWORD, VOYAGE_API_KEY and LLM_PROVIDER_API_KEY. Only those keys are read, and they are written to the cluster without entering Terraform state."
+  type        = string
+  default     = "../../.env"
 }
 
 variable "allowed_cidrs" {

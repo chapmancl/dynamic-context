@@ -22,7 +22,8 @@ services:
       AWS_SESSION_TOKEN: ${AWS_SESSION_TOKEN:-}
     volumes:
       # The AWS profile, including an SSO session, for Bedrock, Secrets Manager and MONGO_AUTH=aws.
-      - ~/.aws:/root/.aws
+      # Read-only: a root container refreshing the SSO cache would lock the host user out of it.
+      - ~/.aws:/root/.aws:ro
       # Agent tokens written by setup --token-file; the folder is git-ignored.
       - ./.tokens:/run/tokens
 
@@ -41,6 +42,6 @@ services:
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
       AWS_SESSION_TOKEN: ${AWS_SESSION_TOKEN:-}
     volumes:
-      - ~/.aws:/root/.aws
+      - ~/.aws:/root/.aws:ro
     ports:
       - "8000:8000"

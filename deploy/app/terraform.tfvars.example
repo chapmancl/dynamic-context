@@ -10,7 +10,10 @@ allowed_cidrs = ["203.0.113.10/32"]
 # certificate_arn = "arn:aws:acm:us-east-2:<account>:certificate/<id>"
 
 # Settings shared by every pod, as in .env. No secret values here: they land in
-# Terraform state. Put them in the Kubernetes secret instead (see AGENTS.md).
+# Terraform state. The stack reads the secrets (MONGO_USERNAME, MONGO_PASSWORD,
+# VOYAGE_API_KEY, LLM_PROVIDER_API_KEY) from secrets_file, ../../.env by default,
+# and writes them to the cluster without storing them in state.
+# secrets_file = "../../.env"
 env = {
   MONGO_URL          = "cluster0.abcde.mongodb.net"
   MONGO_AUTH         = "aws"

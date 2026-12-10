@@ -26,6 +26,21 @@ locals {
   )
 
   https = var.certificate_arn != null
+
+  secret_keys = ["MONGO_USERNAME", "MONGO_PASSWORD", "VOYAGE_API_KEY", "LLM_PROVIDER_API_KEY"]
+  env_lines   = fileexists(var.secrets_file) ? split("\n", replace(file(var.secrets_file), "\r", "")) : []
+  env_pairs = [
+    for line in local.env_lines : regex("^\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*=\\s*(.*?)\\s*$", line)
+    if can(regex("^\\s*[A-Za-z_][A-Za-z0-9_]*\\s*=", line))
+  ]
+  # The last line wins, as in .env; empty values and template placeholders are skipped.
+  secret_values = { for pair in local.env_pairs : pair[0] => trim(pair[1], "\"'")... if contains(local.secret_keys, pair[0]) }
+  secrets = sensitive({
+    for key, values in local.secret_values : key => values[length(values) - 1]
+    if values[length(values) - 1] != "" && !startswith(values[length(values) - 1], "your-")
+  })
+  # Only this number reaches state; it changes when a secret does, which updates the secret and restarts the pods.
+  secrets_revision = nonsensitive(parseint(substr(sha256(jsonencode(local.secrets)), 0, 7), 16))
 }
 
 resource "kubernetes_namespace_v1" "app" {
@@ -49,6 +64,15 @@ resource "kubernetes_config_map_v1" "settings" {
   data = local.settings
 }
 
+resource "kubernetes_secret_v1" "secrets" {
+  metadata {
+    name      = var.secret_name
+    namespace = kubernetes_namespace_v1.app.metadata[0].name
+  }
+  data_wo          = local.secrets
+  data_wo_revision = local.secrets_revision
+}
+
 resource "kubernetes_deployment_v1" "host" {
   for_each = local.hosts
 
@@ -69,8 +93,9 @@ resource "kubernetes_deployment_v1" "host" {
       metadata {
         labels = { app = "mcp-${each.key}" }
         annotations = {
-          # Restart the pods when the shared settings change.
-          "dynamic-context/settings-sha" = sha256(jsonencode(local.settings))
+          # Restart the pods when the shared settings or the secrets change.
+          "dynamic-context/settings-sha"     = sha256(jsonencode(local.settings))
+          "dynamic-context/secrets-revision" = tostring(local.secrets_revision)
         }
       }
 
@@ -90,8 +115,7 @@ resource "kubernetes_deployment_v1" "host" {
 
           env_from {
             secret_ref {
-              name     = var.secret_name
-              optional = true
+              name = kubernetes_secret_v1.secrets.metadata[0].name
             }
           }
 

@@ -193,7 +193,7 @@ async def _mcp_call(base: str, mount: str, tool: str, arguments: dict, token: st
 
 
 def host_checks(checker: Checker, base: str, token: str, strategy: Optional[str] = None,
-                context: Optional[dict] = None) -> None:
+                context: Optional[dict] = None, domain: Optional[str] = None) -> None:
     import httpx
 
     base = base.rstrip("/")
@@ -212,11 +212,19 @@ def host_checks(checker: Checker, base: str, token: str, strategy: Optional[str]
         if reply.status_code == 401:
             raise PermissionError("the host refused the token")
         reply.raise_for_status()
-        state["domain"] = reply.json().get("tool_name")
+        state["domain"] = domain or reply.json().get("tool_name")
         return reply.json().get("available_tools")
 
     def mounted(mount: str) -> bool:
         return bool(mount) and httpx.get(f"{base}/{mount}/llm_tools", headers=headers, timeout=30).status_code == 200
+
+    def need_domain() -> str:
+        name = state.get("domain")
+        if not mounted(name):
+            # Behind a load balancer, /tools_config may come from a pod without a domain.
+            raise Warn(f"data domain {name!r} is not mounted here; name one with --domain" if name
+                       else "no data domain is mounted on this host; name one with --domain")
+        return name
 
     def memory():
         if not mounted("memory"):
@@ -226,15 +234,13 @@ def host_checks(checker: Checker, base: str, token: str, strategy: Optional[str]
             raise Warn("no strategies stored yet: run dynamic-mcp setup --load-memory")
         return {"strategy_recall": found["strategies"][0].get("strategy_key")}
 
-    def domain():
-        name = state.get("domain")
-        if not mounted(name):
-            raise Warn("no data domain is mounted on this host")
+    def domain_check():
+        name = need_domain()
         info = asyncio.run(_mcp_call(base, name, "get_collection_info", {}, token))
         return {"domain": name, "get_collection_info": "ok" if info else "empty"}
 
     def strategy_run():
-        name = state.get("domain")
+        name = need_domain()
         reply = httpx.post(
             f"{base}/{name}/prompt/{strategy}", headers=headers, timeout=120,
             json={"context": context or {"question": "dynamic-mcp check"}},
@@ -249,7 +255,7 @@ def host_checks(checker: Checker, base: str, token: str, strategy: Optional[str]
     if not checker.run("host health", health) or not checker.run("token", token_check):
         return
     checker.run("memory", memory)
-    checker.run("data domain", domain)
+    checker.run("data domain", domain_check)
     if strategy:
         checker.run(f"strategy run {strategy}", strategy_run)
 
@@ -257,6 +263,7 @@ def host_checks(checker: Checker, base: str, token: str, strategy: Optional[str]
 def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--host", help="Check a running host at this URL instead of the local settings")
     parser.add_argument("--token-file", help="File holding the agent token for --host (or set MCP_TOKEN)")
+    parser.add_argument("--domain", help="With --host: the data domain to check, when the host's own config names none")
     parser.add_argument("--strategy", help="With --host: also run this strategy key through the data domain")
     parser.add_argument("--context", help="With --strategy: JSON context for the run")
     parser.add_argument("--no-model", action="store_true", help="Skip the model call (it costs a few tokens)")
@@ -276,7 +283,8 @@ def run(args: argparse.Namespace, out: Callable[[str], None] = print) -> int:
 
             checker.run("token", missing)
         else:
-            host_checks(checker, args.host, token, args.strategy, json.loads(args.context) if args.context else None)
+            host_checks(checker, args.host, token, args.strategy,
+                        json.loads(args.context) if args.context else None, getattr(args, "domain", None))
     else:
         local_checks(checker, model=not args.no_model)
     return checker.summary()

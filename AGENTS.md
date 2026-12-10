@@ -52,8 +52,9 @@ dynamic-mcp init        # or: cp src/dynamic_mcp/env.example .env
 # 2. Check the settings and every credential they need.
 docker compose --profile setup run --rm --entrypoint dynamic-mcp setup check
 
-# 3. Preview, then run setup. The agent token goes to .tokens/agent.
-docker compose --profile setup run --rm setup --dry-run
+# 3. Preview with the same flags, then run setup. The agent token goes to .tokens/agent.
+docker compose --profile setup run --rm setup \
+  --load-tools --load-memory --seed-agent --agent-name <name> --dry-run
 docker compose --profile setup run --rm setup \
   --load-tools --load-memory --seed-agent --agent-name <name> --token-file /run/tokens/agent
 
@@ -87,6 +88,10 @@ embedding model, and one model call (`--no-model` skips it).
 | `WARN mongodb: ... not created yet` | Setup has not run. | Run step 3. |
 | `WARN mongodb: sample databases missing` | The sample dataset is not loaded. | Load it in Atlas, or ignore it for your own data. |
 | `FAIL token: the host refused the token` | The token belongs to another cluster or was regenerated. | Rerun setup with `--seed-agent --token-file`. |
+| `WARN data domain: ... name one with --domain` | The address answers from a pod without a data domain, as on EKS. | Add `--domain <Domain>`. |
+| A strategy run passes but its answer reports a failed search | The check passes when the run completes. | Read the pod logs; a `401` from Voyage means the key did not reach the pods. |
+| AWS CLI or Terraform: `permission denied` on `~/.aws/sso/cache` | A container from an older compose file rewrote the SSO cache as root. | Delete that cache file, run `aws sso login`; compose now mounts `~/.aws` read-only. |
+| `docker login` to ECR fails with `The stub received bad data` | Docker Desktop's Windows credential helper, from WSL. | Log in with a temporary `DOCKER_CONFIG` folder (see the README). |
 
 ## Deploying
 
@@ -96,17 +101,19 @@ Mode. Follow [Deploy To EKS](README.md#deploy-to-eks) in the README. On EKS:
 - **Settings** go in `env` in `deploy/app/terraform.tfvars`, with the same
   names as `.env`. That file rejects keys that look secret, because Terraform
   state stores every value.
-- **Secrets** go in Secrets Manager (`MONGO_CREDS`, with the ARN in the
-  cluster stack's `secret_arns`) or in the Kubernetes secret `dynamic-mcp`,
-  which the person creates with `kubectl` from a file under `config/`. Never
-  put a secret in a `.tfvars` file.
+- **Secrets** stay in `.env` (or in Secrets Manager through `MONGO_CREDS`,
+  with the ARN in the cluster stack's `secret_arns`). The app stack reads only
+  the secret keys from `.env` and writes them to the cluster as write-only
+  values, so they never enter Terraform state. Never put a secret in a
+  `.tfvars` file.
 - **AWS access** comes from the pod role (`pod_role_arn`), which replaces the
   mounted `~/.aws`. With `MONGO_AUTH=aws`, ask the person to map that role in
   Atlas.
 - **Network access**: the pods reach Atlas from the NAT addresses
   (`nat_public_ips`), which must be on the Atlas IP access list.
-- **Check** the result with `dynamic-mcp check --host <public_url>`. Setup still
-  runs from the person's machine.
+- **Check** the result with `dynamic-mcp check --host <public_url> --domain
+  <Domain>`. On EKS `/tools_config` is answered by the memory pod, so name the
+  domain to check. Setup still runs from the person's machine.
 
 Ask before `terraform apply` or `destroy`: both create or remove billed AWS
 resources.

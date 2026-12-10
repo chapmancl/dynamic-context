@@ -145,6 +145,24 @@ class HostCheckTests(unittest.TestCase):
         lines = self.run_host(routes, {("demo", "get_collection_info"): {"x": 1}})
         self.assertEqual(lines[2], "WARN memory: the memory module is not mounted on this host")
 
+    def test_a_domain_served_by_another_pod_is_found_with_the_domain_option(self):
+        # /tools_config came from the memory pod; the domain sits behind the same address.
+        routes = {
+            "/health": reply(200, {"status": "healthy"}),
+            "/tools_config": reply(200, {"available_tools": ["memory", "agent"], "tool_name": None}),
+            "/memory/llm_tools": reply(200, {}),
+            "/demo/llm_tools": reply(200, {}),
+        }
+        calls = {
+            ("memory", "strategy_recall"): {"count": 1, "strategies": [{"strategy_key": "s"}]},
+            ("demo", "get_collection_info"): {"x": 1},
+        }
+        without = self.run_host(routes, calls, strategy="s")
+        self.assertEqual(without[3], "WARN data domain: no data domain is mounted on this host; name one with --domain")
+        self.assertEqual(without[4], "WARN strategy run s: no data domain is mounted on this host; name one with --domain")
+        with_domain = self.run_host(routes, calls, domain="demo")
+        self.assertEqual(with_domain[3], "PASS data domain: {'domain': 'demo', 'get_collection_info': 'ok'}")
+
 
 class SetupTokenFileTests(unittest.TestCase):
     def test_the_agent_token_goes_to_the_file_and_not_to_the_screen(self):
