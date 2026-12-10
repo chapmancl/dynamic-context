@@ -1,0 +1,21 @@
+region       = "us-east-2"
+cluster_name = "dynamic-context"
+image        = "<ecr_repository_url>:4.0.0"
+
+domains = ["AirbnbSearch"]
+
+# Addresses allowed to reach the public load balancer.
+allowed_cidrs = ["203.0.113.10/32"]
+
+# certificate_arn = "arn:aws:acm:us-east-2:<account>:certificate/<id>"
+
+# Settings shared by every pod, as in .env. No secret values here: they land in
+# Terraform state. Put them in the Kubernetes secret instead (see AGENTS.md).
+env = {
+  MONGO_URL          = "cluster0.abcde.mongodb.net"
+  MONGO_AUTH         = "aws"
+  LLM_PROVIDER       = "bedrock"
+  LLM_MODEL_ID       = "global.anthropic.claude-sonnet-4-6"
+  EMBEDDING_MODEL_ID = "voyage-4"
+  # MONGO_CREDS      = "arn:aws:secretsmanager:us-east-2:<account>:secret:<name>"
+}

@@ -14,4 +14,5 @@ htmlcov
 *.key
 config/
 .tokens/
+deploy/
 terraform.tfstate*

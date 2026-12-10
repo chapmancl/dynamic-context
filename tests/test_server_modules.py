@@ -467,6 +467,47 @@ class ConfigStoreAuthTests(unittest.TestCase):
         self.assertEqual(result, (False, None))
 
 
+class SystemPromptTests(unittest.TestCase):
+    def build(self, agent_instructions, stored):
+        settings = SimpleNamespace(**{**SETTINGS, "agent_instructions": agent_instructions})
+        with patch("dynamic_mcp.server.app.ConfigStore") as store_class:
+            store = store_class.return_value
+            if isinstance(stored, Exception):
+                store.master_instructions.side_effect = stored
+            else:
+                store.master_instructions.return_value = stored
+            server = DynamicMCPServer(settings, modules=["memory"])
+        return server, store
+
+    def test_without_a_file_the_stored_master_instructions_are_the_system_prompt(self):
+        server, store = self.build("", "## blueprint")
+        store.master_instructions.assert_called_once_with("cfg")
+        self.assertEqual(server.llm_client.system, [{"text": "## blueprint"}])
+        self.assertEqual(server.settings.agent_instructions, "## blueprint")
+
+    def test_an_instructions_file_wins_and_memory_is_not_read(self):
+        server, store = self.build("be brief", "## blueprint")
+        store.master_instructions.assert_not_called()
+        self.assertEqual(server.llm_client.system, [{"text": "be brief"}])
+
+    def test_an_unreachable_memory_leaves_no_system_prompt(self):
+        server, _ = self.build("", ConnectionError("down"))
+        self.assertIsNone(server.llm_client.system)
+
+    def test_the_store_reads_the_latest_version(self):
+        store = ConfigStore(SimpleNamespace(**SETTINGS))
+        store.mongo_client = MagicMock()
+        collection = store.mongo_client.client.__getitem__.return_value.__getitem__.return_value
+        collection.find_one.return_value = {"content": "  text \n"}
+        self.assertEqual(store.master_instructions("mem"), "text")
+        store.mongo_client.client.__getitem__.assert_called_with("mem")
+        collection.find_one.assert_called_once_with(
+            {"strategy_key": "master_instructions"}, sort=[("version_seq", -1)], projection={"content": 1}
+        )
+        collection.find_one.return_value = None
+        self.assertEqual(store.master_instructions("mem"), "")
+
+
 def unsigned_token(header, payload):
     """A token nobody signed: the claims are whatever the sender wrote."""
     def part(value):

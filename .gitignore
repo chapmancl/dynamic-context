@@ -13,4 +13,9 @@ htmlcov/
 *.key
 /config/
 /.tokens/
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+*.tfplan
 .vscode/

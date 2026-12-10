@@ -1,0 +1,16 @@
+region = "us-east-2"
+name   = "dynamic-context"
+
+# Leave vpc_id unset to create a new VPC. To use an existing one, set all three;
+# the private subnets need outbound internet through NAT.
+# vpc_id             = "vpc-..."
+# public_subnet_ids  = ["subnet-...", "subnet-..."]
+# private_subnet_ids = ["subnet-...", "subnet-..."]
+
+# Extra principals given cluster-admin, for example an SSO role.
+# admin_principal_arns = ["arn:aws:iam::<account>:role/<role>"]
+
+# Secrets Manager secrets the pods may read for MONGO_CREDS.
+# secret_arns = ["arn:aws:secretsmanager:us-east-2:<account>:secret:<name>-??????"]
+
+# tags = { project = "dynamic-context" }

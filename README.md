@@ -44,6 +44,7 @@ lives in the code, and what is not built.
 | `src/dynamic_mcp/` | The Python package (`dynamic_mcp`): the `dynamic-mcp` command, the host, tool modules, query handlers, the memory service, setup and its seeds, and token checks. |
 | `setup/` | Only the [setup guide](setup/README.md); the setup code and seed files are in `src/dynamic_mcp/setup/`. |
 | `docs/` | Design documents: the context patterns and the memory layer. |
+| `deploy/` | Terraform for EKS: `cluster/` (network, EKS Auto Mode, IAM, ECR) and `app/` (the pods and load balancers). |
 | `tests/` | The test suite, run against the built wheel. |
 
 ## Documentation
@@ -190,6 +191,62 @@ docker compose run --build --rm package-tests
 ```
 
 The test image installs the built wheel and does not include the source tree.
+
+## Deploy To EKS
+
+`deploy/` holds two Terraform stacks. Get the Docker flow working first: setup
+and the checks still run from your machine.
+
+- **`deploy/cluster`** creates an EKS Auto Mode cluster, an ECR repository and
+  a pod IAM role. It uses an existing VPC when you set `vpc_id` and subnet
+  ids, and otherwise creates a VPC with one NAT gateway.
+- **`deploy/app`** runs one pod per data domain (`MCP_MODULES=query`) and one
+  pod for memory and the agent tools. A public load balancer routes
+  `/<Domain>` to its domain pod and everything else to the memory and agent
+  pod. An internal load balancer with the same routes is each pod's
+  `MONGO_MCP_ROOT`, so a sub-agent can call any domain.
+
+```bash
+# 1. Cluster, registry and pod role.
+cd deploy/cluster
+cp terraform.tfvars.example terraform.tfvars    # edit: region, vpc_id, secret_arns
+terraform init && terraform apply
+$(terraform output -raw kubeconfig_command)
+
+# 2. Build and push the host image, tagged with the release version.
+REPO=$(terraform output -raw ecr_repository_url)
+aws ecr get-login-password --region <region> | docker login --username AWS --password-stdin ${REPO%%/*}
+docker build --platform linux/amd64 --target mcp-host -t $REPO:4.0.0 ../..
+docker push $REPO:4.0.0
+
+# 3. The pods.
+cd ../app
+cp terraform.tfvars.example terraform.tfvars    # edit: image, domains, allowed_cidrs, env
+terraform init && terraform apply
+```
+
+Then, in Atlas:
+
+- With `MONGO_AUTH=aws`, map `pod_role_arn` to a database user.
+- Add `nat_public_ips` to the IP access list.
+
+Terraform state stores every value, so `env` in `deploy/app/terraform.tfvars`
+refuses keys that look secret. Keep secrets in the `MONGO_CREDS` secret, or
+in a Kubernetes secret built from a file in the git-ignored `config/` folder:
+
+```bash
+kubectl -n dynamic-context create secret generic dynamic-mcp --from-env-file=config/secrets.env
+kubectl -n dynamic-context rollout restart deployment
+```
+
+Check the deployment with the agent token from setup:
+
+```bash
+dynamic-mcp check --host $(terraform output -raw public_url) --token-file .tokens/agent
+```
+
+The public load balancer accepts only `allowed_cidrs`. Set `certificate_arn`
+to serve HTTPS, and keep `MCP_AUTH_ENABLED=true`, the default.
 
 ## Install The Package
 

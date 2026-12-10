@@ -103,3 +103,11 @@ class ConfigStore:
         except Exception as e:
             logger.error(f"Failed to save LLM conversation: {e}")
             return None
+
+    def master_instructions(self, memory_db: str) -> str:
+        """The latest stored master_instructions strategy, or "" when none is stored."""
+        self.mongo_client.sync_connect_to_mongodb()
+        doc = self.mongo_client.client[memory_db]["memory_semantic"].find_one(
+            {"strategy_key": "master_instructions"}, sort=[("version_seq", -1)], projection={"content": 1}
+        )
+        return ((doc or {}).get("content") or "").strip()

@@ -126,10 +126,21 @@ class DynamicMCPServer:
         self.auth = MongoTokenVerifier(self.store, strict=strict)
         if not strict:
             logger.info("FastMCP auth in non-strict mode (MCP_AUTH_ENABLED=false) — identity parsed from token, validation skipped")
+        if not getattr(settings, "agent_instructions", ""):
+            settings.agent_instructions = self._stored_instructions()
         self.llm_client = ServerBedrockClient(settings)
         set_query_capture_enabled(os.environ.get("QUERY_LOGGING", "").lower() in ("1", "true", "yes"))
 
     # ---- modules ----
+
+    def _stored_instructions(self) -> str:
+        """The system prompt from the master_instructions strategy in memory, or ""."""
+        try:
+            text = self.store.master_instructions(self.settings.memory_db)
+        except Exception as e:
+            logger.warning("Could not read master_instructions from memory: %s", e)
+            return ""
+        return text if isinstance(text, str) else ""
 
     def add_module(self, module: ToolModule) -> None:
         """Enable a module supplied in code, in addition to those named in MCP_MODULES."""

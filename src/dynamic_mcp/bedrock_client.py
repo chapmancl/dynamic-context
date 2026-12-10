@@ -1014,7 +1014,10 @@ class ServerBedrockClient(BedrockClient):
         if instructions:
             self.system = [{"text": instructions}]
         else:
-            logger.warning("ServerBedrockClient: agent_instructions EMPTY — system prompt NOT set")
+            logger.warning(
+                "ServerBedrockClient: no system prompt; set AGENT_INSTRUCTIONS_FILE or load the "
+                "master_instructions strategy with setup --load-memory"
+            )
 
     def _format_invoke_request(
         self,

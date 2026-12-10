@@ -90,6 +90,23 @@ embedding model, and one model call (`--no-model` skips it).
 
 ## Deploying
 
-The EKS deployment (`deploy/`) is not written yet. Until it is, use the Docker
-Compose flow above. On EKS the same settings apply; the pod's IAM role
-replaces the mounted `~/.aws`.
+After the Docker Compose flow works, `deploy/` puts the same image on EKS Auto
+Mode. Follow [Deploy To EKS](README.md#deploy-to-eks) in the README. On EKS:
+
+- **Settings** go in `env` in `deploy/app/terraform.tfvars`, with the same
+  names as `.env`. That file rejects keys that look secret, because Terraform
+  state stores every value.
+- **Secrets** go in Secrets Manager (`MONGO_CREDS`, with the ARN in the
+  cluster stack's `secret_arns`) or in the Kubernetes secret `dynamic-mcp`,
+  which the person creates with `kubectl` from a file under `config/`. Never
+  put a secret in a `.tfvars` file.
+- **AWS access** comes from the pod role (`pod_role_arn`), which replaces the
+  mounted `~/.aws`. With `MONGO_AUTH=aws`, ask the person to map that role in
+  Atlas.
+- **Network access**: the pods reach Atlas from the NAT addresses
+  (`nat_public_ips`), which must be on the Atlas IP access list.
+- **Check** the result with `dynamic-mcp check --host <public_url>`. Setup still
+  runs from the person's machine.
+
+Ask before `terraform apply` or `destroy`: both create or remove billed AWS
+resources.
