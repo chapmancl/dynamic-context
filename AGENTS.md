@@ -1,0 +1,95 @@
+# Guide For AI Agents
+
+This guide is for an AI coding agent that helps a person configure, set up and
+check a dynamic-context host. Read [README.md](README.md) for what the project
+does; this file covers how to get it running with someone, safely.
+
+The work is a short interview, then four commands:
+`dynamic-mcp init`, `dynamic-mcp check`, `dynamic-mcp setup`, and
+`dynamic-mcp check --host`.
+
+## Rules
+
+- **Never handle secret values.** Do not ask the person to paste a password,
+  API key, or token into the chat, and do not open, print or summarize `.env`.
+  Tell them which lines to fill in and let them edit the file themselves.
+- **Never commit secrets.** `.env`, `config/` and `.tokens/` are git-ignored;
+  keep them that way. Do not copy secret values into other files, logs or memory.
+- **Keep tokens in files.** Run setup with `--token-file` so the agent token is
+  written to a file instead of the screen, and give the host check the file
+  with `--token-file`.
+- **Check before and after every change.** `dynamic-mcp check` never prints a
+  secret; quote its output to the person.
+- **Use Docker for Python.** Every command below has a Docker Compose form.
+
+## The Interview
+
+Ask these in order. Each answer sets specific `.env` lines; skip questions
+that an earlier answer settles.
+
+| # | Ask | Sets |
+|---|---|---|
+| 1 | Where will the host run: a laptop with Docker, AWS, or Azure? | Which questions 3 and 4 apply. For AWS with SSO, the person runs `aws sso login`; compose mounts `~/.aws`. |
+| 2 | What is the Atlas cluster's host name? | `MONGO_URL` = the host only, for example `cluster0.abcde.mongodb.net`. No `mongodb+srv://`, user or path. |
+| 3 | How should the host sign in to MongoDB: a database user and password, or an AWS IAM role mapped to a database user? | `MONGO_AUTH=password` with `MONGO_USERNAME` and `MONGO_PASSWORD`, or `MONGO_AUTH=aws` with neither. IAM needs the `[aws]` extra and works only with AWS credentials. |
+| 4 | Where are secrets kept: in `.env`, AWS Secrets Manager, or Azure Key Vault? | Nothing more for `.env`. Otherwise `MONGO_CREDS` = the secret's ARN or name (Secrets Manager, `[aws]` extra) or its URL `https://<vault>.vault.azure.net/secrets/<name>` (Key Vault, `[azure]` extra). The secret is JSON with any of `username`, `password`, `uri`, `voyageapikey`; variables in `.env` override it. |
+| 5 | Which model provider and model? | `LLM_PROVIDER` = `bedrock`, `openai`, `azure_openai`, `gemini` or `grove`, and `LLM_MODEL_ID` in that provider's own naming. Bedrock also needs `AWS_REGION`; the others need `LLM_ENDPOINT` and `LLM_PROVIDER_API_KEY`. |
+| 6 | Which embedding model? | `EMBEDDING_MODEL_ID` (default `voyage-4`) and `VOYAGE_API_KEY`. The vector indexes are 1024-dimensional, so the model must produce 1024-dimension vectors. |
+| 7 | Which modules should this host serve? | `MCP_MODULES`: `query` (one data domain, named by `MCP_TOOL_NAME`), `memory`, `agent` (needs `memory`). Hosts split across machines set `MONGO_MCP_ROOT` to the address that reaches the others. `IS_LOCAL=true` offers sub-agents only this host's domain; set `false` when strategies use several domains. |
+| 8 | Is a gateway in front of the host that already checks tokens? | `MCP_AUTH_ENABLED=true` (default) checks every token against `agent_identities`. Use `false` only behind such a gateway. |
+| 9 | Demo data or your own? | Demo: load the Atlas sample dataset into the cluster, then use setup's `--load-tools --airbnb-vectors`. Own data: add a tool config document to `mcp_config.mcp_tools`; see [Context Patterns](docs/context-patterns.md) and the seed file `src/dynamic_mcp/setup/seeds/mcp_config.mcp_tools.json`. |
+| 10 | For Docker builds, which extras? | `CLOUD_EXTRA` = `aws` (default), `azure`, or `aws,azure`. Bedrock, IAM auth and Secrets Manager need `aws`; Key Vault needs `azure`. |
+
+## The Commands
+
+Run them in this order. The Docker Compose form is shown; with the package
+installed, drop everything before `dynamic-mcp`.
+
+```bash
+# 1. Write .env from the template, then have the person fill it in.
+dynamic-mcp init        # or: cp src/dynamic_mcp/env.example .env
+
+# 2. Check the settings and every credential they need.
+docker compose --profile setup run --rm --entrypoint dynamic-mcp setup check
+
+# 3. Preview, then run setup. The agent token goes to .tokens/agent.
+docker compose --profile setup run --rm setup --dry-run
+docker compose --profile setup run --rm setup \
+  --load-tools --load-memory --seed-agent --agent-name <name> --token-file /run/tokens/agent
+
+# 4. Start the host, then check it end to end.
+docker compose --profile host up -d --build mcp-host
+docker compose --profile setup run --rm --entrypoint dynamic-mcp setup \
+  check --host http://mcp-host:8000 --token-file /run/tokens/agent \
+  --strategy airbnb_listing_map_output --context '{"question": "Lofts in Porto with a view"}'
+```
+
+`--strategy` is optional; it runs one stored strategy through the agent, which
+calls the model.
+
+## Reading The Check
+
+Each line is `PASS`, `WARN` or `FAIL`, and the command exits non-zero only on
+`FAIL`. The local check runs: settings, AWS credentials (only when a setting
+needs them), the secret store (when `MONGO_CREDS` is set), MongoDB, the
+embedding model, and one model call (`--no-model` skips it).
+
+| Output | Cause | Fix |
+|---|---|---|
+| `MONGO_URL must be the cluster host only` | A connection string was pasted. | Keep only the host. |
+| `LLM_PROVIDER must be one of ...` | A cloud name such as `aws` instead of a provider. | Use `bedrock` for AWS. |
+| `no longer read, remove them` | Variables from an older version, for example `CLOUD_PROVIDER` or `SETTINGS_MODULE`. | Delete those lines. |
+| `no AWS credentials` | No profile, SSO session or role in reach. | `aws sso login`, or check the `~/.aws` mount. |
+| MongoDB authentication fails with `MONGO_AUTH=aws` | The role is not mapped to a database user, or `MONGO_CREDS` points the host at another cluster's secret. | Map the role in Atlas; remove a stale `MONGO_CREDS`. |
+| `... needs dynamic-mcp[aws]` or `[azure]` | The library for a chosen setting is not installed. | Rebuild with the right `CLOUD_EXTRA`, or `pip install "dynamic-mcp[...]"`. |
+| `returns N dimensions; the vector indexes use 1024` | The embedding model's vector size does not match. | Choose a 1024-dimension model. |
+| Model call fails with a validation or access error | A model id from another provider's naming, or no model access in that region. | Use the provider's own model id; enable access. |
+| `WARN mongodb: ... not created yet` | Setup has not run. | Run step 3. |
+| `WARN mongodb: sample databases missing` | The sample dataset is not loaded. | Load it in Atlas, or ignore it for your own data. |
+| `FAIL token: the host refused the token` | The token belongs to another cluster or was regenerated. | Rerun setup with `--seed-agent --token-file`. |
+
+## Deploying
+
+The EKS deployment (`deploy/`) is not written yet. Until it is, use the Docker
+Compose flow above. On EKS the same settings apply; the pod's IAM role
+replaces the mounted `~/.aws`.

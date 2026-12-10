@@ -1,0 +1,46 @@
+services:
+  package-tests:
+    build:
+      context: .
+      target: package-tests
+    image: dynamic-mcp-package-tests:local
+    command: ["python", "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"]
+
+  setup:
+    profiles: ["setup"]
+    build:
+      context: .
+      target: setup
+      args:
+        CLOUD_EXTRA: ${CLOUD_EXTRA:-aws}
+    image: dynamic-mcp-setup:local
+    env_file:
+      - .env
+    environment:
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+      AWS_SESSION_TOKEN: ${AWS_SESSION_TOKEN:-}
+    volumes:
+      # The AWS profile, including an SSO session, for Bedrock, Secrets Manager and MONGO_AUTH=aws.
+      - ~/.aws:/root/.aws
+      # Agent tokens written by setup --token-file; the folder is git-ignored.
+      - ./.tokens:/run/tokens
+
+  mcp-host:
+    profiles: ["host"]
+    build:
+      context: .
+      target: mcp-host
+      args:
+        CLOUD_EXTRA: ${CLOUD_EXTRA:-aws}
+    image: dynamic-mcp-host:local
+    env_file:
+      - .env
+    environment:
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+      AWS_SESSION_TOKEN: ${AWS_SESSION_TOKEN:-}
+    volumes:
+      - ~/.aws:/root/.aws
+    ports:
+      - "8000:8000"

@@ -1,0 +1,62 @@
+{
+  "_comment": "Atlas Search vector index definitions for the dynamic_mcp.memory package. Apply these in the Atlas UI (Search > Create Index) or via the Atlas Admin API. The embedding dimension must match your EMBEDDING_MODEL_ID: 1024 for amazon.titan-embed-text-v2:0 and voyage-4.",
+  "database": "mcp_config",
+  "indexes": [
+    {
+      "name": "memory_episodic_vector_index",
+      "collection": "memory_episodic",
+      "type": "vectorSearch",
+      "definition": {
+        "fields": [
+          {"type": "vector", "path": "embedding", "numDimensions": 1024, "similarity": "cosine"},
+          {"type": "filter", "path": "session_id"},
+          {"type": "filter", "path": "memory_type"},
+          {"type": "filter", "path": "importance"},
+          {"type": "filter", "path": "tags"}
+        ]
+      }
+    },
+    {
+      "name": "memory_semantic_vector_index",
+      "collection": "memory_semantic",
+      "type": "vectorSearch",
+      "definition": {
+        "fields": [
+          {"type": "vector", "path": "embedding", "numDimensions": 1024, "similarity": "cosine"},
+          {"type": "filter", "path": "strategy_key"},
+          {"type": "filter", "path": "tags"}
+        ]
+      }
+    }
+  ],
+  "regular_indexes": [
+    {
+      "collection": "memory_episodic",
+      "keys": {"session_id": 1, "created_at": -1},
+      "comment": "Session-scoped queries and list_sessions sorting"
+    },
+    {
+      "collection": "memory_episodic",
+      "keys": {"memory_type": 1, "created_at": -1},
+      "comment": "Filter by memory_type (task, session:summary, etc.)"
+    },
+    {
+      "collection": "memory_episodic",
+      "keys": {"created_at": -1},
+      "comment": "Default sort for memory_query"
+    },
+    {
+      "collection": "memory_semantic",
+      "keys": {"strategy_key": 1, "version_seq": -1},
+      "unique": true,
+      "sparse": true,
+      "comment": "One document per strategy version; latest-version lookup by strategy_key"
+    },
+    {
+      "collection": "memory_schemas",
+      "keys": {"schema_name": 1},
+      "unique": true,
+      "comment": "Exact schema_name lookup for schema_declare upsert"
+    }
+  ]
+}
