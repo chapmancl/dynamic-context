@@ -218,8 +218,8 @@ REPO=$(terraform output -raw ecr_repository_url)
 # From WSL with Docker Desktop, run `export DOCKER_CONFIG=$(mktemp -d)` first: the
 # Windows credential helper rejects ECR logins. Delete that folder after the push.
 aws ecr get-login-password --region <region> | docker login --username AWS --password-stdin ${REPO%%/*}
-docker build --platform linux/amd64 --target mcp-host -t $REPO:4.0.0 ../..
-docker push $REPO:4.0.0
+docker build --platform linux/amd64 --target mcp-host -t $REPO:4.0.1 ../..
+docker push $REPO:4.0.1
 
 # 3. The pods.
 cd ../app

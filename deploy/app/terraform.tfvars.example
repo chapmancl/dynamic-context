@@ -1,6 +1,6 @@
 region       = "us-east-2"
 cluster_name = "dynamic-context"
-image        = "<ecr_repository_url>:4.0.0"
+image        = "<ecr_repository_url>:4.0.1"
 
 domains = ["AirbnbSearch"]
 

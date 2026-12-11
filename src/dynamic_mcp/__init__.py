@@ -25,7 +25,7 @@ class for adding a tool group from another package.
 import importlib
 
 # Package version
-__version__ = "4.0.0"
+__version__ = "4.0.1"
 
 # Public name -> submodule. Resolved on first access, so importing dynamic_mcp (or one
 # part of it, such as dynamic_mcp.memory) does not import the parts that are not used.

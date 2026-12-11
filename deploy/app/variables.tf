@@ -9,7 +9,7 @@ variable "cluster_name" {
 }
 
 variable "image" {
-  description = "The mcp-host image, for example <ecr_repository_url>:4.0.0."
+  description = "The mcp-host image, for example <ecr_repository_url>:4.0.1."
   type        = string
 }
 
