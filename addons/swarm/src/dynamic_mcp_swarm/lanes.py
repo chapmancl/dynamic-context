@@ -18,8 +18,8 @@ Visibility and ownership:
   overwrite or a duplicate memory document.
 - lane_update is now an atomic find_one_and_update on swarm_lane_state, not a
   memory read-merge-write: concurrent updates to different fields of the same
-  lane no longer clobber each other. It still does not implement attempt
-  fencing or leases — that is swarm_claim's job, a later addition.
+  lane no longer clobber each other. It is a plain write and checks no lease or
+  attempt; ``claim`` is the tool that takes a lane.
 """
 
 import datetime
@@ -226,9 +226,9 @@ def register_lane_tools(module) -> None:
     ) -> Dict[str, Any]:
         """Atomically update one of the caller's lanes: status/worker/branch and/or append an event.
 
-        Not a claim: it does not check or set attempt fencing, so it does not
-        resolve two workers racing for the same lane. swarm_claim is a later,
-        separate addition for that.
+        A plain write, not a claim: it checks no lease and no attempt number, so it can overwrite a
+        claimed lane's status or worker. Use ``claim`` to take a lane; this is for the owner's own
+        bookkeeping until heartbeat, complete and fail exist.
         """
         owner = _owner(token)
         if not owner:
@@ -240,3 +240,35 @@ def register_lane_tools(module) -> None:
         if doc is None:
             return {"error": f"lane not found: {coordinator_id}/{lane_id}"}
         return {"lane_state": _lane_view(doc)}
+
+    @module.tool()
+    async def claim(
+        coordinator_id: Annotated[str, Field(description="Coordinator record id (the run) to claim a lane in.")],
+        worker_id: Annotated[str, Field(description="Stable id of the claiming worker. Retrying with the same id returns its live claim.")],
+        lane_id: Annotated[Optional[str], Field(default=None, description="Claim this lane. Omit to claim the oldest claimable lane in the run.")] = None,
+        token: Annotated[AccessToken, Depends(get_access_token)] = None,
+    ) -> Dict[str, Any]:
+        """Claim a lane for a worker: atomic, first claim wins, with a 2 minute lease.
+
+        A lane is claimable when it is ready, or its holder's lease has expired. When several
+        workers race for a lane exactly one gets ``claimed`` true; the others get false and a
+        reason. The result carries the lane's ``attempt`` number and, from memory, its plan
+        (spec and depends_on). A worker that already holds a live claim gets it back unchanged.
+        """
+        owner = _owner(token)
+        if not owner:
+            return {"error": "No verified identity on this call."}
+        result = await lane_state.claim_lane(
+            module.lane_state_collection(), owner=owner, run=coordinator_id, worker_id=worker_id, lane=lane_id,
+        )
+        if not result["claimed"]:
+            return {"claimed": False, "reason": result["reason"]}
+        doc = result["doc"]
+        response: Dict[str, Any] = {"claimed": True, "resumed": result["resumed"], "lane_state": _lane_view(doc)}
+        plan_doc, plan_error = await _own_record(module, token, owner, doc["memory_id"], MEMORY_TYPE_LANE)
+        if plan_error:
+            response["plan_error"] = plan_error["error"]
+        else:
+            plan = plan_doc.get("payload") or {}
+            response["plan"] = {"spec": plan.get("spec"), "depends_on": plan.get("depends_on", [])}
+        return response

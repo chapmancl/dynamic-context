@@ -7,9 +7,10 @@ memory id. Creating a lane is an upsert on that key with $setOnInsert, so a retr
 create returns the existing lane unchanged; the same key with a different spec is a
 conflict, never a silent overwrite (the addendum to 6b1c64f1d9cf8007d96d7473).
 
-This is a minimal, first-cut atomic store: natural-key dedup and a single-document
-conditional update. Attempt fencing, leases and heartbeats (the full claim protocol)
-are later, separate work on top of this collection.
+This is a minimal atomic store: natural-key dedup, a single-document conditional
+update, and the claim (a conditional findAndModify that takes a ready lane, or one whose
+lease has expired, and bumps its attempt number). Heartbeat, complete and fail, which
+check that attempt number, are later work on top of this collection.
 """
 
 import datetime
@@ -22,6 +23,7 @@ from pymongo.errors import DuplicateKeyError
 
 COLLECTION = "swarm_lane_state"
 NATURAL_KEY = ("owner", "project", "run", "lane")
+LEASE_SECONDS = 120  # decision 6b1c64f1d9cf8007d96d7473: lease 2 minutes, heartbeat 30 seconds
 
 
 def spec_hash(spec: str, depends_on: List[str]) -> str:
@@ -69,6 +71,7 @@ async def create_lane(
         "worker_id": None,
         "branch": None,
         "attempt": 0,
+        "lease_expires": None,
         "events": [{"type": "created", "at": now.isoformat()}],
         "created_at": now,
         "updated_at": now,
@@ -123,3 +126,63 @@ async def update_lane(
     return await collection.find_one_and_update(
         {"owner": owner, "run": run, "lane": lane}, update, return_document=ReturnDocument.AFTER,
     )
+
+
+async def claim_lane(
+    collection, *, owner: str, run: str, worker_id: str, lane: Optional[str] = None,
+    lease_seconds: int = LEASE_SECONDS, now: Optional[datetime.datetime] = None,
+) -> Dict[str, Any]:
+    """Claim one lane for ``worker_id``. Returns {"doc", "claimed", "resumed", "reason"}.
+
+    With ``lane`` it claims that lane, otherwise the oldest claimable lane in the run. A lane is
+    claimable when it is ``ready``, or ``claimed`` with an expired lease (a dead worker). The
+    take is one findAndModify with the claimable test in its filter, so of any number of workers
+    racing for a lane exactly one wins; the rest get ``claimed`` False. Each take adds one to
+    ``attempt``, the fencing number a zombie worker's later writes will be checked against.
+
+    A worker that already holds a live claim (on ``lane``, or anywhere in the run when ``lane``
+    is omitted) gets that claim back unchanged (``resumed`` True), so a retried call is safe.
+    """
+    now = now or _now()
+    base: Dict[str, Any] = {"owner": owner, "run": run}
+    if lane:
+        base["lane"] = lane
+
+    own = await collection.find_one(
+        {**base, "status": "claimed", "worker_id": worker_id, "lease_expires": {"$gt": now}},
+    )
+    if own is not None:
+        return {"doc": own, "claimed": True, "resumed": True, "reason": None}
+
+    # Inside one $set stage every expression reads the document as it was before the update,
+    # so both uses of next_attempt below are old attempt + 1.
+    next_attempt = {"$add": [{"$ifNull": ["$attempt", 0]}, 1]}
+    take = [{"$set": {
+        "status": "claimed",
+        "worker_id": worker_id,
+        "branch": None,
+        "lease_expires": now + datetime.timedelta(seconds=lease_seconds),
+        "updated_at": now,
+        "attempt": next_attempt,
+        "events": {"$concatArrays": [
+            {"$ifNull": ["$events", []]},
+            [{"type": "claimed", "worker_id": worker_id, "at": now.isoformat(), "attempt": next_attempt}],
+        ]},
+    }}]
+    doc = await collection.find_one_and_update(
+        {**base, "$or": [{"status": "ready"}, {"status": "claimed", "lease_expires": {"$lt": now}}]},
+        take, sort=[("created_at", 1)], return_document=ReturnDocument.AFTER,
+    )
+    if doc is not None:
+        return {"doc": doc, "claimed": True, "resumed": False, "reason": None}
+
+    if not lane:
+        return {"doc": None, "claimed": False, "resumed": False, "reason": "no lane in this run is ready to claim"}
+    current = await get_lane(collection, owner=owner, run=run, lane=lane)
+    if current is None:
+        reason = "lane not found"
+    elif current.get("status") == "claimed":
+        reason = f"lane is held by worker '{current.get('worker_id')}' until {current.get('lease_expires')}"
+    else:
+        reason = f"lane is not ready (status '{current.get('status')}')"
+    return {"doc": None, "claimed": False, "resumed": False, "reason": reason}

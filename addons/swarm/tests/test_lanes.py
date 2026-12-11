@@ -207,5 +207,48 @@ class LaneReadAndUpdateTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("error", result)
 
 
+class ClaimToolTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.module = _build_module()
+        self.call = self.module.server.call_prefixed
+        self.collection = self.module._collection
+
+    async def test_a_claim_returns_the_attempt_and_the_plan_from_memory(self):
+        self.collection.find_one.return_value = None  # no live claim of its own yet
+        self.collection.find_one_and_update.return_value = {
+            "_id": "x", "lane": "A2", "status": "claimed", "worker_id": "w1", "attempt": 1, "memory_id": "mem1",
+        }
+        self.call.return_value = (True, {"results": [{
+            "memory_type": "task:lane", "payload": {"owner": "alice", "spec": "do it", "depends_on": ["A1"]},
+        }]})
+
+        result = await self.module.dispatch["claim"](coordinator_id="coord1", worker_id="w1", token=ALICE)
+
+        self.assertTrue(result["claimed"])
+        self.assertEqual(result["lane_state"]["attempt"], 1)
+        self.assertNotIn("_id", result["lane_state"])
+        self.assertEqual(result["plan"], {"spec": "do it", "depends_on": ["A1"]})
+        _, toolname, kwargs = self.call.call_args.args
+        self.assertEqual((toolname, kwargs["ids"]), ("memory_query", ["mem1"]))
+        claim_filter = self.collection.find_one_and_update.call_args.args[0]
+        self.assertEqual((claim_filter["owner"], claim_filter["run"]), ("alice", "coord1"))
+
+    async def test_losing_the_race_reports_not_claimed_with_a_reason(self):
+        self.collection.find_one.return_value = None
+        self.collection.find_one_and_update.return_value = None
+
+        result = await self.module.dispatch["claim"](coordinator_id="coord1", worker_id="w2", token=ALICE)
+
+        self.assertEqual(result["claimed"], False)
+        self.assertIn("ready", result["reason"])
+        self.call.assert_not_called()
+
+    async def test_a_claim_with_no_identity_is_refused(self):
+        result = await self.module.dispatch["claim"](coordinator_id="coord1", worker_id="w1", token={})
+
+        self.assertIn("error", result)
+        self.collection.find_one_and_update.assert_not_awaited()
+
+
 if __name__ == "__main__":
     unittest.main()
