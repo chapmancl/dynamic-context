@@ -127,10 +127,7 @@ commands:
   extras, or cannot pull from `ghcr.io`. Set `DYNAMIC_MCP_IMAGE=dynamic-mcp:local`
   in `.env` so a local build is never mixed up with a pulled release, choose
   the extras with `CLOUD_EXTRA`, and add `--build` to the first compose command
-  (and after every code change). Also set `ADDONS` to a comma-separated list of
-  `addons/` directory names (for example `ADDONS=swarm`) to build and install
-  those addon packages into the image; enable each one at runtime by adding its
-  name to `MCP_MODULES`.
+  (and after every code change).
 
 ### 1. Configure
 

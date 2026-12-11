@@ -15,7 +15,6 @@ services:
       target: mcp-host
       args:
         CLOUD_EXTRA: ${CLOUD_EXTRA:-aws}
-        ADDONS: ${ADDONS:-}
     image: ${DYNAMIC_MCP_IMAGE:-ghcr.io/chapmancl/dynamic-context:latest}
     entrypoint: ["dynamic-mcp", "setup"]
     env_file:
@@ -38,7 +37,6 @@ services:
       target: mcp-host
       args:
         CLOUD_EXTRA: ${CLOUD_EXTRA:-aws}
-        ADDONS: ${ADDONS:-}
     image: ${DYNAMIC_MCP_IMAGE:-ghcr.io/chapmancl/dynamic-context:latest}
     env_file:
       - .env
