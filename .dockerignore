@@ -16,3 +16,4 @@ config/
 .tokens/
 deploy/
 terraform.tfstate*
+addons/
