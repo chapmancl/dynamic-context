@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dynamic-mcp-files"
+version = "0.1.0"
+description = "S3 file tools for dynamic-context: each caller's workspace and session files."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "dynamic-mcp",
+    "boto3>=1.35",
+]
+
+[project.entry-points."dynamic_mcp.modules"]
+files = "dynamic_mcp_files:FilesModule"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["dynamic_mcp_files*"]

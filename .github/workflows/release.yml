@@ -118,6 +118,39 @@ jobs:
           labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
           cache-from: type=gha
 
+      # Files addon: tested and published on top of the core image just pushed above, under its own name.
+      - name: Files addon version
+        id: files_version
+        run: |
+          echo "version=$(python3 -c "import tomllib; print(tomllib.load(open('addons/files/pyproject.toml', 'rb'))['project']['version'])")" >> "$GITHUB_OUTPUT"
+
+      - name: Files addon test
+        uses: docker/build-push-action@v6
+        with:
+          context: addons/files
+          target: tests
+          build-args: BASE_IMAGE=${{ env.IMAGE }}:${{ steps.version.outputs.version }}
+          load: true
+          tags: dynamic-files-tests:ci
+      - run: docker run --rm dynamic-files-tests:ci
+
+      - name: Files addon image
+        uses: docker/build-push-action@v6
+        with:
+          context: addons/files
+          target: addon
+          platforms: ${{ env.PLATFORMS }}
+          build-args: BASE_IMAGE=${{ env.IMAGE }}:${{ steps.version.outputs.version }}
+          push: true
+          tags: |
+            ${{ env.IMAGE }}-files:${{ steps.files_version.outputs.version }}
+            ${{ env.IMAGE }}-files:latest
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.files_version.outputs.version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
       - name: Summary
         run: |
           {
