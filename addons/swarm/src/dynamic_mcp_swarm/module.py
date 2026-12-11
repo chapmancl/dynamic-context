@@ -1,6 +1,8 @@
 from dynamic_mcp.addon import AddonInfo
 from dynamic_mcp.server import ToolModule
 
+from .lanes import register_lane_tools
+
 
 class SwarmModule(ToolModule):
     info = AddonInfo(
@@ -12,5 +14,5 @@ class SwarmModule(ToolModule):
     )
 
     def register_tools(self):
-        # No tools yet. The lane and claim tools are added on top of the memory module.
-        pass
+        register_lane_tools(self)
+        # swarm_claim (atomic first-claim-wins) is a later addition on top of these.
