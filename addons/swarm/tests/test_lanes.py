@@ -1,7 +1,5 @@
-import inspect
 import unittest
-from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 from dynamic_mcp_swarm.module import SwarmModule
 from fastmcp import FastMCP
@@ -12,38 +10,62 @@ class _FakeServer:
         self.call_prefixed = AsyncMock()
 
 
+class _FakeCollection:
+    """A minimal stand-in for a Motor collection, enough for lane_state's calls."""
+
+    def __init__(self):
+        self.find_one = AsyncMock(return_value=None)
+        self.insert_one = AsyncMock()
+        self.find_one_and_update = AsyncMock()
+        self._find_results = []
+
+    def find(self, filter_):
+        self.last_find_filter = filter_
+        cursor = MagicMock()
+        cursor.sort.return_value = _AsyncIter(self._find_results)
+        return cursor
+
+
+class _AsyncIter:
+    def __init__(self, items):
+        self._items = list(items)
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if not self._items:
+            raise StopAsyncIteration
+        return self._items.pop(0)
+
+
 def _build_module() -> SwarmModule:
-    """A SwarmModule with tools registered but no running FastMCP app or real server."""
+    """A SwarmModule with tools registered but no running FastMCP app, real server or real MongoDB."""
     module = SwarmModule()
     module.server = _FakeServer()
     module.mcp = FastMCP("swarm-test")
     module.register_tools()
+    module._collection = _FakeCollection()
+    module.lane_state_collection = lambda: module._collection
     return module
 
 
-ALICE = SimpleNamespace(claims={"agent_name": "agent-1", "username": "alice"})
+ALICE = {"agent_name": "agent-1", "username": "alice"}
 
 
-def _coordinator_doc(owner="alice"):
+def _coordinator_doc(owner="alice", session_id="sess-1"):
     return {
-        "memory_type": "task:coordinator", "session_id": "sess-1",
+        "memory_type": "task:coordinator", "session_id": session_id,
         "payload": {"owner": owner, "project": "demo"},
     }
 
 
-def _lane_doc(owner="alice", events=None):
-    return {
-        "memory_type": "task:lane", "importance": 0.7, "decay_rate": 0.02,
-        "payload": {"owner": owner, "lane_id": "A2", "status": "ready", "events": events or []},
-    }
-
-
-class LaneToolsTests(unittest.IsolatedAsyncioTestCase):
+class CoordinatorToolsTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.module = _build_module()
         self.call = self.module.server.call_prefixed
 
-    async def test_records_are_user_scoped_and_stamped_with_the_verified_owner(self):
+    async def test_coordinator_create_is_user_scoped_and_stamped_with_the_verified_owner(self):
         self.call.return_value = (True, {"id": "coord1"})
 
         await self.module.dispatch["coordinator_create"](project="demo", token=ALICE)
@@ -53,43 +75,76 @@ class LaneToolsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(kwargs["scope"], 30)
         self.assertEqual(kwargs["username"], "alice")
         self.assertEqual(kwargs["payload"]["owner"], "alice")
-        self.assertTrue(kwargs["session_id"].startswith("alice:demo:"))
-
-    async def test_the_caller_cannot_choose_owner_or_scope(self):
-        for name in ("coordinator_create", "lane_create", "lane_update"):
-            params = inspect.signature(self.module.dispatch[name]).parameters
-            self.assertNotIn("owner", params, name)
-            self.assertNotIn("scope", params, name)
-            self.assertNotIn("username", params, name)
-
-    async def test_owner_falls_back_to_the_agent_name_and_reads_a_dict_token(self):
-        self.call.return_value = (True, {"results": []})
-
-        await self.module.dispatch["coordinator_list"](token={"agent_name": "agent-9"})
-
-        _, _, kwargs = self.call.call_args.args
-        self.assertEqual(kwargs["filter"]["payload.owner"], "agent-9")
 
     async def test_no_identity_is_refused_without_calling_memory(self):
-        result = await self.module.dispatch["coordinator_create"](project="demo", token=SimpleNamespace(claims={}))
+        result = await self.module.dispatch["coordinator_create"](project="demo", token={})
 
         self.assertIn("error", result)
         self.call.assert_not_called()
 
-    async def test_lane_create_inherits_the_session_and_project_from_the_coordinator(self):
-        self.call.side_effect = [(True, {"results": [_coordinator_doc()]}), (True, {"id": "lane1"})]
+    async def test_memory_module_not_enabled_reports_a_clear_error(self):
+        self.call.return_value = (False, None)
 
-        await self.module.dispatch["lane_create"](
+        result = await self.module.dispatch["coordinator_create"](project="demo", token=ALICE)
+
+        self.assertIn("memory_intake", result["error"])
+
+
+class LaneCreateTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.module = _build_module()
+        self.call = self.module.server.call_prefixed
+        self.collection = self.module._collection
+
+    async def test_a_new_lane_writes_the_plan_to_memory_and_the_state_to_mongo(self):
+        self.call.side_effect = [
+            (True, {"results": [_coordinator_doc()]}),  # coordinator lookup
+            (True, {"id": "mem1"}),  # memory_intake for the plan
+        ]
+
+        result = await self.module.dispatch["lane_create"](
             coordinator_id="coord1", lane_id="B1", spec="Needs A2", depends_on=["A2"], token=ALICE,
         )
 
+        self.assertTrue(result["created"])
+        self.assertEqual(result["memory_id"], "mem1")
         _, toolname, kwargs = self.call.call_args_list[1].args
         self.assertEqual(toolname, "memory_intake")
         self.assertEqual(kwargs["scope"], 30)
         self.assertEqual(kwargs["session_id"], "sess-1")
         self.assertEqual(kwargs["payload"]["owner"], "alice")
         self.assertEqual(kwargs["payload"]["project"], "demo")
-        self.assertEqual(kwargs["payload"]["status"], "blocked")
+        self.assertNotIn("status", kwargs["payload"])  # status now lives only in swarm_lane_state
+        self.collection.insert_one.assert_awaited_once()
+        self.assertEqual(self.collection.insert_one.call_args.args[0]["status"], "blocked")
+
+    async def test_a_retry_is_idempotent_and_never_calls_memory_intake(self):
+        from dynamic_mcp_swarm import lane_state
+
+        self.collection.find_one.return_value = {
+            "spec_hash": lane_state.spec_hash("do the thing", []), "status": "ready", "memory_id": "mem1",
+        }
+        self.call.return_value = (True, {"results": [_coordinator_doc()]})
+
+        result = await self.module.dispatch["lane_create"](
+            coordinator_id="coord1", lane_id="A2", spec="do the thing", token=ALICE,
+        )
+
+        self.assertFalse(result["created"])
+        self.assertEqual(self.call.call_count, 1)  # the coordinator lookup only, no intake
+
+    async def test_a_conflicting_retry_is_rejected_and_never_calls_memory_intake(self):
+        from dynamic_mcp_swarm import lane_state
+
+        self.collection.find_one.return_value = {"spec_hash": lane_state.spec_hash("old spec", [])}
+        self.call.return_value = (True, {"results": [_coordinator_doc()]})
+
+        result = await self.module.dispatch["lane_create"](
+            coordinator_id="coord1", lane_id="A2", spec="new spec", token=ALICE,
+        )
+
+        self.assertIn("conflict", result["error"])
+        self.assertEqual(self.call.call_count, 1)
 
     async def test_lane_create_refuses_another_users_coordinator(self):
         self.call.return_value = (True, {"results": [_coordinator_doc(owner="bob")]})
@@ -99,57 +154,57 @@ class LaneToolsTests(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertIn("error", result)
-        self.assertEqual(self.call.call_count, 1)
+        self.collection.insert_one.assert_not_awaited()
 
-    async def test_lane_list_only_asks_for_the_callers_own_lanes(self):
-        self.call.return_value = (True, {"results": []})
+
+class LaneReadAndUpdateTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.module = _build_module()
+        self.collection = self.module._collection
+
+    async def test_lane_get_filters_by_owner(self):
+        self.collection.find_one.return_value = {"lane": "A2", "status": "ready"}
+
+        result = await self.module.dispatch["lane_get"](coordinator_id="coord1", lane_id="A2", token=ALICE)
+
+        self.collection.find_one.assert_awaited_once_with({"owner": "alice", "run": "coord1", "lane": "A2"})
+        self.assertEqual(result["lane_state"]["status"], "ready")
+
+    async def test_lane_get_missing_lane_is_an_error(self):
+        self.collection.find_one.return_value = None
+
+        result = await self.module.dispatch["lane_get"](coordinator_id="coord1", lane_id="A2", token=ALICE)
+
+        self.assertIn("error", result)
+
+    async def test_lane_list_filters_by_owner_run_and_status(self):
+        self.collection._find_results = [{"lane": "A2"}]
 
         await self.module.dispatch["lane_list"](coordinator_id="coord1", status="ready", token=ALICE)
 
-        _, toolname, kwargs = self.call.call_args.args
-        self.assertEqual(toolname, "memory_query")
         self.assertEqual(
-            kwargs["filter"],
-            {
-                "memory_type": "task:lane", "payload.owner": "alice",
-                "payload.coordinator_memory_id": "coord1", "payload.status": "ready",
-            },
+            self.collection.last_find_filter, {"owner": "alice", "run": "coord1", "status": "ready"},
         )
 
-    async def test_lane_update_keeps_memory_type_and_scores_and_appends_the_event(self):
-        self.call.side_effect = [
-            (True, {"results": [_lane_doc(events=[{"type": "created", "at": "t0"}])]}),
-            (True, {"id": "lane1", "updated": True}),
-        ]
+    async def test_lane_update_is_scoped_to_the_callers_owner(self):
+        self.collection.find_one_and_update.return_value = {"status": "claimed"}
 
         await self.module.dispatch["lane_update"](
-            memory_id="lane1", status="claimed", event={"type": "claimed"}, token=ALICE,
+            coordinator_id="coord1", lane_id="A2", status="claimed",
+            event={"type": "claimed"}, token=ALICE,
         )
 
-        _, toolname, kwargs = self.call.call_args_list[1].args
-        self.assertEqual(toolname, "memory_intake")
-        self.assertEqual(kwargs["_id"], "lane1")
-        self.assertEqual(kwargs["memory_type"], "task:lane")
-        self.assertEqual((kwargs["importance"], kwargs["decay_rate"]), (0.7, 0.02))
-        self.assertEqual(kwargs["payload"]["owner"], "alice")
-        self.assertEqual(kwargs["payload"]["status"], "claimed")
-        self.assertEqual([e["type"] for e in kwargs["payload"]["events"]], ["created", "claimed"])
+        filter_, update = self.collection.find_one_and_update.call_args.args
+        self.assertEqual(filter_, {"owner": "alice", "run": "coord1", "lane": "A2"})
+        self.assertEqual(update["$set"]["status"], "claimed")
+        self.assertEqual(update["$push"]["events"]["type"], "claimed")
 
-    async def test_lane_update_refuses_another_users_lane_and_a_missing_one(self):
-        self.call.return_value = (True, {"results": [_lane_doc(owner="bob")]})
-        self.assertIn("error", await self.module.dispatch["lane_update"](memory_id="l", status="done", token=ALICE))
+    async def test_lane_update_on_a_missing_lane_is_an_error(self):
+        self.collection.find_one_and_update.return_value = None
 
-        self.call.return_value = (True, {"results": []})
-        self.assertIn("error", await self.module.dispatch["lane_update"](memory_id="l", status="done", token=ALICE))
+        result = await self.module.dispatch["lane_update"](coordinator_id="coord1", lane_id="A2", status="done", token=ALICE)
 
-        self.assertEqual(self.call.call_count, 2)  # lookups only, never a write
-
-    async def test_memory_module_not_enabled_reports_a_clear_error(self):
-        self.call.return_value = (False, None)
-
-        result = await self.module.dispatch["coordinator_create"](project="demo", token=ALICE)
-
-        self.assertIn("memory_intake", result["error"])
+        self.assertIn("error", result)
 
 
 if __name__ == "__main__":

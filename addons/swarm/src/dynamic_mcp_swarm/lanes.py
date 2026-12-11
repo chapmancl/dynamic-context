@@ -1,22 +1,25 @@
-"""Lane and coordinator tools: task:lane / task:coordinator records in the memory module.
+"""Lane and coordinator tools.
 
-These tools create, list and update plain memory documents by calling the
-memory module's tools in-process, through ``server.call_prefixed``, with the
-caller's own token.
+task:coordinator records stay a plain memory document. task:lane records now hold
+only the plan (spec, depends_on) in memory; runtime state (status, worker_id,
+branch, attempt, events) lives in swarm_lane_state, a dedicated MongoDB collection
+reached directly (decision 6b1c64f1d9cf8007d96d7473 supersedes the earlier
+no-direct-DB-access rule for this addon). Memory writes still go through
+server.call_prefixed with the caller's token.
 
 Visibility and ownership:
 
-- Records are written at scope 30 (this user, any agent), never shared. A
-  caller cannot choose the scope. Scope 30 is also the only scope the memory
-  ``query`` filter searches (scopes 0, 10 and 20 live in another collection),
-  so lists and lookups by filter work.
-- ``owner`` is stamped from the verified token, never from an argument, and
-  every read filters on it. The memory module does not check ownership on
-  writes by id, so ``lane_update`` checks it here.
-
-``lane_update`` is a read-merge-write: it is not atomic and is not a claim.
-Live lane state is meant to move to ``swarm_lane_state`` with an atomic claim;
-this module only covers the plan records.
+- Memory records are written at scope 30 (this user, any agent), never shared,
+  and the caller cannot choose the scope. owner is stamped from the verified
+  token, never from an argument, and every read filters on it.
+- lane_create is idempotent end to end: a retried call with the same spec
+  returns the existing lane (in both swarm_lane_state and memory) unchanged;
+  the same natural key with a different spec is a conflict, never a silent
+  overwrite or a duplicate memory document.
+- lane_update is now an atomic find_one_and_update on swarm_lane_state, not a
+  memory read-merge-write: concurrent updates to different fields of the same
+  lane no longer clobber each other. It still does not implement attempt
+  fencing or leases — that is swarm_claim's job, a later addition.
 """
 
 import datetime
@@ -25,6 +28,8 @@ from typing import Annotated, Any, Dict, List, Optional
 from fastapi import Depends
 from fastmcp.server.dependencies import AccessToken, get_access_token
 from pydantic import Field
+
+from . import lane_state
 
 MEMORY_TYPE_COORDINATOR = "task:coordinator"
 MEMORY_TYPE_LANE = "task:lane"
@@ -67,6 +72,11 @@ async def _own_record(module, token, owner: str, memory_id: str, memory_type: st
     if doc is None or doc.get("memory_type") != memory_type or (doc.get("payload") or {}).get("owner") != owner:
         return None, {"error": f"{memory_type} record not found: {memory_id}"}
     return doc, None
+
+
+def _lane_view(doc: Dict[str, Any]) -> Dict[str, Any]:
+    """A lane_state document without MongoDB's own _id, which callers never need."""
+    return {key: value for key, value in doc.items() if key != "_id"}
 
 
 def register_lane_tools(module) -> None:
@@ -128,10 +138,11 @@ def register_lane_tools(module) -> None:
         depends_on: Annotated[Optional[List[str]], Field(default=None, description="lane_id values that must be done before this lane is ready.")] = None,
         token: Annotated[AccessToken, Depends(get_access_token)] = None,
     ) -> Dict[str, Any]:
-        """Create a task:lane record under the caller's coordinator. Status starts 'ready' with no dependencies, else 'blocked'.
+        """Create a lane: its plan (spec, depends_on) in memory, its live state in swarm_lane_state.
 
-        The lane takes its project and session from the coordinator and is owned by the verified caller.
-        Not idempotent: a retry creates a second record until lanes get a natural key in swarm_lane_state.
+        Idempotent: a retried call with the same (coordinator, lane_id, spec,
+        depends_on) returns the existing lane and writes nothing new. The same
+        (coordinator, lane_id) with a different spec is a conflict.
         """
         owner = _owner(token)
         if not owner:
@@ -141,108 +152,91 @@ def register_lane_tools(module) -> None:
             return error
         project = (coordinator.get("payload") or {}).get("project")
         depends_on = depends_on or []
-        payload = {
-            "owner": owner,
-            "coordinator_memory_id": coordinator_id,
-            "lane_id": lane_id,
-            "project": project,
-            "depends_on": depends_on,
-            "spec": spec,
-            "status": "blocked" if depends_on else "ready",
-            "worker_id": None,
-            "branch": None,
-            "events": [{"type": "created", "at": _now()}],
-        }
-        return await _memory_call(
+        collection = module.lane_state_collection()
+
+        existing = await lane_state.get_lane(collection, owner=owner, run=coordinator_id, lane=lane_id)
+        if existing is not None:
+            if existing.get("spec_hash") != lane_state.spec_hash(spec, depends_on):
+                return {"error": "conflict: this lane already exists with a different spec"}
+            return {"lane_state": _lane_view(existing), "created": False}
+
+        memory_result = await _memory_call(
             module, token, "intake",
             content=f"Swarm lane {lane_id}: {spec}",
             memory_type=MEMORY_TYPE_LANE,
             session_id=coordinator.get("session_id"),
-            payload=payload, scope=RECORD_SCOPE, username=owner,
+            payload={
+                "owner": owner, "coordinator_memory_id": coordinator_id,
+                "lane_id": lane_id, "project": project, "depends_on": depends_on, "spec": spec,
+            },
+            scope=RECORD_SCOPE, username=owner,
             tags=["swarm", "lane", lane_id],
             entities=[lane_id, *([project] if project else [])],
             related_docs=[{"id": coordinator_id, "relation": "lane_of", "explicit": True}],
         )
+        memory_id = memory_result.get("id")
+        if not memory_id:
+            return {"error": "failed to write the lane plan to memory", "detail": memory_result}
+
+        result = await lane_state.create_lane(
+            collection, owner=owner, project=project, run=coordinator_id, lane=lane_id,
+            memory_id=memory_id, spec=spec, depends_on=depends_on,
+        )
+        if result["error"]:
+            return {"error": result["error"], "memory_id": memory_id}
+        return {"lane_state": _lane_view(result["doc"]), "created": result["created"], "memory_id": memory_id}
 
     @module.tool()
     async def lane_get(
-        memory_id: Annotated[Optional[str], Field(default=None, description="ObjectId hex of the lane record. Preferred when known.")] = None,
-        coordinator_id: Annotated[Optional[str], Field(default=None, description="Coordinator record id; combine with lane_id when memory_id is not known.")] = None,
-        lane_id: Annotated[Optional[str], Field(default=None, description="Lane identifier; combine with coordinator_id when memory_id is not known.")] = None,
+        coordinator_id: Annotated[str, Field(description="Coordinator record id the lane belongs to.")],
+        lane_id: Annotated[str, Field(description="Lane identifier.")],
         token: Annotated[AccessToken, Depends(get_access_token)] = None,
     ) -> Dict[str, Any]:
-        """Fetch one of the caller's task:lane records, by memory id or by (coordinator_id, lane_id)."""
+        """Fetch one of the caller's lanes' live state (status, worker, branch, events)."""
         owner = _owner(token)
         if not owner:
             return {"error": "No verified identity on this call."}
-        if memory_id:
-            doc, error = await _own_record(module, token, owner, memory_id, MEMORY_TYPE_LANE)
-            return error or {"results": [doc], "count": 1}
-        if not (coordinator_id and lane_id):
-            return {"error": "Provide memory_id, or both coordinator_id and lane_id."}
-        filter_ = {
-            "memory_type": MEMORY_TYPE_LANE,
-            "payload.owner": owner,
-            "payload.coordinator_memory_id": coordinator_id,
-            "payload.lane_id": lane_id,
-        }
-        return await _memory_call(module, token, "query", filter=filter_, limit=1)
+        doc = await lane_state.get_lane(module.lane_state_collection(), owner=owner, run=coordinator_id, lane=lane_id)
+        if doc is None:
+            return {"error": f"lane not found: {coordinator_id}/{lane_id}"}
+        return {"lane_state": _lane_view(doc)}
 
     @module.tool()
     async def lane_list(
         coordinator_id: Annotated[str, Field(description="Coordinator record id to list lanes for.")],
         status: Annotated[Optional[str], Field(default=None, description="Filter to this status, e.g. 'ready', 'blocked', 'claimed', 'done', 'failed'.")] = None,
-        limit: Annotated[int, Field(default=50, description="Maximum lanes to return.", ge=1, le=500)] = 50,
         token: Annotated[AccessToken, Depends(get_access_token)] = None,
     ) -> Dict[str, Any]:
-        """List the caller's task:lane records for one coordinator run, newest first."""
+        """List the caller's lanes' live state for one coordinator run, newest first."""
         owner = _owner(token)
         if not owner:
             return {"error": "No verified identity on this call."}
-        filter_: Dict[str, Any] = {
-            "memory_type": MEMORY_TYPE_LANE,
-            "payload.owner": owner,
-            "payload.coordinator_memory_id": coordinator_id,
-        }
-        if status:
-            filter_["payload.status"] = status
-        return await _memory_call(module, token, "query", filter=filter_, limit=limit)
+        docs = await lane_state.list_lanes(module.lane_state_collection(), owner=owner, run=coordinator_id, status=status)
+        return {"results": [_lane_view(doc) for doc in docs], "count": len(docs)}
 
     @module.tool()
     async def lane_update(
-        memory_id: Annotated[str, Field(description="ObjectId hex of the caller's lane record to update.")],
+        coordinator_id: Annotated[str, Field(description="Coordinator record id the lane belongs to.")],
+        lane_id: Annotated[str, Field(description="Lane identifier.")],
         status: Annotated[Optional[str], Field(default=None, description="New status, e.g. 'ready', 'blocked', 'claimed', 'done', 'failed'.")] = None,
         worker_id: Annotated[Optional[str], Field(default=None, description="Stable id of the worker now assigned to this lane.")] = None,
         branch: Annotated[Optional[str], Field(default=None, description="Git branch the worker is using for this lane.")] = None,
         event: Annotated[Optional[Dict[str, Any]], Field(default=None, description="An event to append to the lane's events[] log, e.g. {'type': 'claimed', 'by': 'worker-1'}. 'at' is stamped automatically if absent.")] = None,
         token: Annotated[AccessToken, Depends(get_access_token)] = None,
     ) -> Dict[str, Any]:
-        """Update one of the caller's task:lane records: status/worker/branch and/or append an event.
+        """Atomically update one of the caller's lanes: status/worker/branch and/or append an event.
 
-        Reads the current payload, merges in the given fields, and writes the
-        whole payload back: not atomic, and not a claim. Concurrent updates to
-        the same lane can race.
+        Not a claim: it does not check or set attempt fencing, so it does not
+        resolve two workers racing for the same lane. swarm_claim is a later,
+        separate addition for that.
         """
         owner = _owner(token)
         if not owner:
             return {"error": "No verified identity on this call."}
-        doc, error = await _own_record(module, token, owner, memory_id, MEMORY_TYPE_LANE)
-        if error:
-            return error
-        payload = dict(doc.get("payload") or {})
-        if status is not None:
-            payload["status"] = status
-        if worker_id is not None:
-            payload["worker_id"] = worker_id
-        if branch is not None:
-            payload["branch"] = branch
-        if event is not None:
-            stamped = dict(event)
-            stamped.setdefault("at", _now())
-            payload["events"] = [*payload.get("events", []), stamped]
-        # An update resets memory_type, importance and decay_rate unless they are passed again.
-        return await _memory_call(
-            module, token, "intake", _id=memory_id, payload=payload,
-            memory_type=MEMORY_TYPE_LANE,
-            importance=doc.get("importance", 0.5), decay_rate=doc.get("decay_rate", 0.01),
+        doc = await lane_state.update_lane(
+            module.lane_state_collection(), owner=owner, run=coordinator_id, lane=lane_id,
+            status=status, worker_id=worker_id, branch=branch, event=event,
         )
+        if doc is None:
+            return {"error": f"lane not found: {coordinator_id}/{lane_id}"}
+        return {"lane_state": _lane_view(doc)}
