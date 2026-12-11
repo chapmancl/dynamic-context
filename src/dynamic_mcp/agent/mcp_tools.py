@@ -25,6 +25,7 @@ from fastmcp import Context
 from fastmcp.dependencies import CurrentContext
 from starlette.requests import Request
 from .prompt_agent import PromptAgent
+from .. import remote_modules
 from ..timeout_logging import log_timeout
 
 logger = logging.getLogger(__name__)
@@ -202,9 +203,12 @@ def build_mcp_http_call(jwt: str, base_url: Any) -> Callable[[str, dict], Any]:
 
         _mongo_mcp_root = _os.environ.get("MONGO_MCP_ROOT", "").rstrip("/")
         _memory_runtime_url = _os.environ.get("MEMORY_RUNTIME_URL", "").rstrip("/")
+        _remote_base = remote_modules.base_url_for(endpoint_name)
 
         if endpoint_name == "memory" and _memory_runtime_url:
             mcp_url = _memory_runtime_url
+        elif _remote_base:
+            mcp_url = f"{_remote_base}/{endpoint_name}/mcp"
         elif _mongo_mcp_root:
             mcp_url = f"{_mongo_mcp_root}/{endpoint_name}/mcp"
         else:
@@ -272,6 +276,7 @@ def register_agent_tools(
     get_tools_fn: Callable[[], List[Dict[str, Any]]],
     save_fn: Optional[Callable] = None,
     local_call_fn: Optional[Callable] = None,
+    remote_tools_fn: Optional[Callable] = None,
 ) -> Dict[str, Any]:
     """Register agent orchestration tools on the given FastMCP instance.
 
@@ -286,6 +291,8 @@ def register_agent_tools(
                    memory), the sub-agent's tool call is executed IN-PROCESS (handled=True)
                    instead of an HTTP self-loopback — this avoids the connection saturation
                    (ConnectTimeout / 60s waits) seen under fan-out. handled=False → HTTP.
+    remote_tools_fn: Optional async ``(jwt) -> List[dict]`` returning the toolSpecs of modules
+                   other pods serve (MCP_REMOTE_MODULES); they are added to the sub-agent catalog.
 
     Returns
     -------
@@ -357,6 +364,8 @@ def register_agent_tools(
             return await _http_call(toolname, tool_input)
 
         tool_catalog = get_tools_fn()
+        if remote_tools_fn is not None:
+            tool_catalog = [*tool_catalog, *await remote_tools_fn(jwt)]
         agent = PromptAgent(
             settings=settings,
             mcp_call_fn=mcp_call_fn,

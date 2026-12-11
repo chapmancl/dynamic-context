@@ -3,6 +3,7 @@
 from typing import Any, Dict, List
 
 from .. import __version__ as MCP_VERSION
+from .. import remote_modules
 from ..addon import AddonInfo
 from ..agent.external_api import register_external_api_tools
 from ..agent.function_builder import register_function_builder_tools
@@ -28,6 +29,7 @@ class AgentModule(ToolModule):
             register_agent_tools(
                 self.mcp, server.settings, self.sub_agent_tools,
                 server.store.save_llm_conversation, local_call_fn=server.call_prefixed,
+                remote_tools_fn=remote_modules.toolspecs,
             ),
             in_process=False,
         )

@@ -15,17 +15,20 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from starlette.responses import JSONResponse
 
 from .. import __version__ as MCP_VERSION
+from .. import remote_modules
 from ..addon import resolve_module_class, validate_addon
 from ..bedrock_client import ServerBedrockClient
 from ..config_store import ConfigStore
 from ..mongo_token_verifier import MongoTokenVerifier
 from ..mongodb_client import set_query_capture_enabled
+from ..remote_auth import RemoteIdentityStore
 from .base import ToolModule
 from .capture import QueryCaptureMiddleware
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_MODULES = "query,memory,agent"
+BUILTIN_MODULES = ("query", "memory", "agent")
 
 _bearer = HTTPBearer()
 _optional_bearer = HTTPBearer(auto_error=False)
@@ -82,6 +85,19 @@ def configure_logging() -> None:
         logger.warning("Invalid LOG_LEVEL %r; using WARNING", level_name)
 
 
+def _auth_cache_seconds() -> int:
+    raw = os.environ.get("MCP_AUTH_CACHE_SECONDS", "").strip()
+    if not raw:
+        return 60
+    try:
+        seconds = int(raw)
+    except ValueError:
+        seconds = -1
+    if seconds < 0:
+        raise ValueError("MCP_AUTH_CACHE_SECONDS must be a whole number of seconds, 0 or more")
+    return seconds
+
+
 async def _add_request_id(request: Request, call_next):
     raw_headers = dict(request.scope.get("headers", []))
     existing_id = raw_headers.get(b"x-request-id", b"").decode()
@@ -97,6 +113,9 @@ class DynamicMCPServer:
     MCP_MODULES (default "query,memory,agent") names the modules to mount: built-ins, or
     modules another installed package registers in the "dynamic_mcp.modules" entry-point
     group. ``add_module()`` enables a module supplied in code. Nothing else is loaded.
+
+    With MCP_AUTH_URL set the host is addon-only and detached: it checks tokens through
+    another host's /auth/verify and has no MongoDB client, stored instructions or model client.
     """
 
     def __init__(self, settings, modules: Optional[Iterable[str]] = None):
@@ -111,16 +130,26 @@ class DynamicMCPServer:
         self.modules: Dict[str, ToolModule] = {}
         self._by_mount: Dict[str, ToolModule] = {}
 
-        self.store = ConfigStore(settings)
+        auth_url = os.environ.get("MCP_AUTH_URL", "").strip()
+        self.detached = bool(auth_url)
+        if self.detached and any(name in BUILTIN_MODULES for name in self._enabled):
+            raise ValueError("MCP_AUTH_URL is for addon-only hosts; query, memory and agent need MongoDB.")
         # MCP_AUTH_ENABLED=false is only for hosts behind a gateway that already validated the token.
         strict = os.environ.get("MCP_AUTH_ENABLED", "true").lower() in ("1", "true", "yes")
-        self.auth = MongoTokenVerifier(self.store, strict=strict)
+        if self.detached:
+            self.store = None
+            self.llm_client = None
+            self.auth = MongoTokenVerifier(RemoteIdentityStore(auth_url, _auth_cache_seconds()), strict=strict)
+        else:
+            self.store = ConfigStore(settings)
+            self.auth = MongoTokenVerifier(self.store, strict=strict)
         if not strict:
             logger.info("FastMCP auth in non-strict mode (MCP_AUTH_ENABLED=false) — identity parsed from token, validation skipped")
-        if not getattr(settings, "agent_instructions", ""):
-            settings.agent_instructions = self._stored_instructions()
-        self.llm_client = ServerBedrockClient(settings)
-        set_query_capture_enabled(os.environ.get("QUERY_LOGGING", "").lower() in ("1", "true", "yes"))
+        if not self.detached:
+            if not getattr(settings, "agent_instructions", ""):
+                settings.agent_instructions = self._stored_instructions()
+            self.llm_client = ServerBedrockClient(settings)
+            set_query_capture_enabled(os.environ.get("QUERY_LOGGING", "").lower() in ("1", "true", "yes"))
 
     # ---- modules ----
 
@@ -179,11 +208,17 @@ class DynamicMCPServer:
             missing = [name for name in module.requires if name not in self.modules]
             if missing:
                 raise ValueError(f"MCP module '{module.name}' also needs {missing}; add them to MCP_MODULES.")
+        remote = remote_modules.parse(os.environ.get("MCP_REMOTE_MODULES", ""), os.environ.get("MONGO_MCP_ROOT", ""))
+        for name in remote:
+            if name in self.modules:
+                raise ValueError(f"MCP_REMOTE_MODULES names '{name}', which this host also serves.")
         for module in self.modules.values():
             module.setup(self)
             if module.mount in self._by_mount:
                 raise ValueError(f"Two MCP modules are mounted at '/{module.mount}'.")
             self._by_mount[module.mount] = module
+            if module.mount in remote:
+                raise ValueError(f"MCP_REMOTE_MODULES names '{module.mount}', which this host also serves.")
 
     # ---- in-process tool calls and catalogs ----
 
@@ -204,7 +239,7 @@ class DynamicMCPServer:
     # ---- auth dependencies for HTTP routes ----
 
     def _verify(self, credentials: HTTPAuthorizationCredentials) -> Any:
-        allowed, agent_rec = self.store.check_authorization(credentials.credentials)
+        allowed, agent_rec = self.auth.identity_store.check_authorization(credentials.credentials)
         if not allowed:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
@@ -239,7 +274,8 @@ class DynamicMCPServer:
         """Load the enabled modules and return the FastAPI app. Call it once."""
         self._load_modules()
         app = FastAPI(title=self.settings.TOOL_NAME or "dynamic-mcp", lifespan=self._lifespan)
-        app.add_middleware(QueryCaptureMiddleware, mongo_client=self.store.mongo_client)
+        if not self.detached:
+            app.add_middleware(QueryCaptureMiddleware, mongo_client=self.store.mongo_client)
         app.middleware("http")(_add_request_id)
         self._add_core_routes(app)
         for module in self.modules.values():
@@ -265,6 +301,8 @@ class DynamicMCPServer:
             report = await module.health(token)
             if report is not None:
                 return report
+        if self.detached:
+            return {"status": "healthy", "version": MCP_VERSION}
         # No enabled module reports health (no data domain): check the shared config database.
         try:
             await asyncio.to_thread(self._ping_config_db)
@@ -311,6 +349,24 @@ class DynamicMCPServer:
         async def http_get_tools_config(token: Annotated[str, Depends(self.require_token)]) -> Dict[str, Any]:
             """Regular HTTP GET endpoint for tools config"""
             return {"available_tools": self._active_endpoints(refresh=True), "tool_name": settings.TOOL_NAME}
+
+        if self.detached:
+            return
+
+        @app.post("/auth/verify")
+        async def verify_token(token: Annotated[Optional[Any], Depends(self.optional_token)]) -> Dict[str, Any]:
+            """Check the bearer token for hosts that run without a database; answers with the caller's identity."""
+            if not token:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Invalid authentication credentials",
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+            return {
+                "agent_key": token["agent_key"],
+                "agent_name": token["agent_name"],
+                "scope": token.get("scope", ["read"]),
+            }
 
         @app.post("/vectorize")
         async def vectorize_text(

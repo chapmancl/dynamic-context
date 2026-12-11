@@ -191,6 +191,16 @@ def check_model(settings) -> Dict[str, str]:
     return {"provider": settings.LLM_PROVIDER, "model": settings.LLM_MODEL_ID, "reply": reply.strip()[:40]}
 
 
+def check_token_service(url: str) -> Dict[str, str]:
+    """The verify URL of a detached host must answer 401 to a request with no token."""
+    import httpx
+
+    status = httpx.post(url, timeout=5).status_code
+    if status != 401:
+        raise RuntimeError(f"{url} answered HTTP {status} to a request with no token; expected 401")
+    return {"url": url, "without a token": "401"}
+
+
 def local_checks(checker: Checker, model: bool = True) -> None:
     from .settings import load_settings
 
@@ -198,6 +208,13 @@ def local_checks(checker: Checker, model: bool = True) -> None:
     if not checker.run("settings", lambda: check_settings(settings)):
         return
     module_checks(checker, settings)
+    auth_url = os.getenv("MCP_AUTH_URL", "").strip()
+    if auth_url:
+        # An addon-only host checks tokens through another host and has no database or model.
+        for name in ("aws credentials", "secret store", "mongodb", "embedding model", "model provider"):
+            checker.record("WARN", name, "skipped: MCP_AUTH_URL is set, so this host has no database, embedding or model client")
+        checker.run("token check", lambda: check_token_service(auth_url))
+        return
     if needs_aws(settings):
         checker.run("aws credentials", lambda: check_aws(settings))
     if settings.mongo_creds:

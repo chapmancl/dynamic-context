@@ -16,6 +16,7 @@ import fastmcp
 from fastapi.testclient import TestClient
 
 import dynamic_mcp
+from dynamic_mcp import remote_modules
 from dynamic_mcp.addon import AddonInfo
 from dynamic_mcp.agent import PromptAgent
 from dynamic_mcp.bedrock_client import BedrockClient, ServerBedrockClient
@@ -24,6 +25,7 @@ from dynamic_mcp.mongo_token_verifier import MongoTokenVerifier
 from dynamic_mcp.server import DynamicMCPServer, ToolModule
 from dynamic_mcp.token_service import generate_jwt
 from dynamic_mcp.tools import QueryStep
+from test_remote_modules import FakeHttp
 
 SETTINGS = {
     "TOOL_NAME": "demo", "IS_LOCAL": True, "aws_region": "us-east-1",
@@ -58,7 +60,7 @@ AGENT_TOOLS = [
 ]
 # Every HTTP route and MCP mount the host served before it was split into modules.
 HOST_ROUTES = [
-    "/", "/agent", "/agent/llm_tools", "/demo", "/demo/collection_info", "/demo/health",
+    "/", "/agent", "/agent/llm_tools", "/auth/verify", "/demo", "/demo/collection_info", "/demo/health",
     "/demo/llm_tools", "/demo/prompt/{strategy_key}",
     "/demo/reset", "/health", "/llm_history/save", "/memory",
     "/memory/collection_info", "/memory/get_instructions", "/memory/instructions",
@@ -549,6 +551,256 @@ class McpTokenVerifierTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(access.client_id, "admin")
         self.assertEqual(access.scopes, ["read", "write", "fn_define", "fn_publish"])
         store.mongo_client.get_collection.assert_not_called()
+
+
+VERIFY_URL = "http://auth.example/auth/verify"
+CALLER = {"agent_key": "key-1", "agent_name": "tester", "scope": ["read", "llm:invoke"]}
+
+
+class FakeVerifyEndpoint:
+    """Stands in for httpx.post to another host's /auth/verify."""
+
+    def __init__(self, status=200, body=None):
+        self.status, self.body, self.requests = status, CALLER if body is None else body, []
+
+    def __call__(self, url, headers=None, timeout=None):
+        self.requests.append((url, headers["Authorization"]))
+        return SimpleNamespace(status_code=self.status, json=lambda: self.body)
+
+
+def call_tool(client, mount, token, tool, arguments):
+    """Call one tool over the mount's streamable-HTTP endpoint and return the structured result."""
+    reply = client.post(
+        f"/{mount}/mcp",
+        json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": arguments}},
+        headers={"Authorization": f"Bearer {token}", "Accept": "application/json, text/event-stream"},
+    )
+    if reply.status_code != 200:
+        return reply.status_code, None
+    text = reply.text
+    body = json.loads(next(line[5:] for line in text.splitlines() if line.startswith("data:"))) \
+        if reply.headers["content-type"].startswith("text/event-stream") else reply.json()
+    return 200, body["result"]["structuredContent"]
+
+
+class DetachedHostTests(unittest.TestCase):
+    """MCP_AUTH_URL: an addon-only host with no database, checking tokens at another host."""
+
+    def make(self, verify=None, modules=()):
+        patches = [
+            patch.dict(os.environ, {"MCP_AUTH_URL": VERIFY_URL}),
+            patch("httpx.post", verify or FakeVerifyEndpoint()),
+            patch("dynamic_mcp.server.app.ConfigStore"),
+            patch("dynamic_mcp.server.app.ServerBedrockClient"),
+        ]
+        mocks = [patcher.start() for patcher in patches]
+        for patcher in patches:
+            self.addCleanup(patcher.stop)
+        server = DynamicMCPServer(SimpleNamespace(**SETTINGS), modules=list(modules))
+        server.add_module(EchoModule())
+        return server, mocks[2], mocks[3]
+
+    def test_it_builds_no_database_store_and_no_model_client(self):
+        server, config_store, model_client = self.make()
+        server.build_app()
+        config_store.assert_not_called()
+        model_client.assert_not_called()
+        self.assertEqual((server.store, server.llm_client), (None, None))
+
+    def test_health_is_healthy_with_no_database_check(self):
+        server, _, _ = self.make()
+        with TestClient(server.build_app()) as client:
+            health = client.get("/health").json()
+        self.assertEqual(health["status"], "healthy")
+
+    def test_a_tool_runs_over_mcp_for_a_token_the_verify_endpoint_accepts(self):
+        verify = FakeVerifyEndpoint(200)
+        server, _, _ = self.make(verify)
+        with TestClient(server.build_app()) as client:
+            status, result = call_tool(client, "echo", "caller-jwt", "shout", {"text": "hi"})
+        self.assertEqual((status, result), (200, {"text": "HI"}))
+        self.assertEqual(verify.requests, [(VERIFY_URL, "Bearer caller-jwt")])
+
+    def test_a_token_the_verify_endpoint_refuses_gets_a_401(self):
+        server, _, _ = self.make(FakeVerifyEndpoint(401))
+        with TestClient(server.build_app()) as client:
+            self.assertEqual(call_tool(client, "echo", "caller-jwt", "shout", {"text": "hi"})[0], 401)
+            self.assertEqual(client.get("/tools_config", headers=AUTH).status_code, 401)
+
+    def test_a_token_checked_within_the_period_is_not_asked_again(self):
+        verify = FakeVerifyEndpoint(200)
+        server, _, _ = self.make(verify)
+        with TestClient(server.build_app()) as client:
+            call_tool(client, "echo", "caller-jwt", "shout", {"text": "a"})
+            call_tool(client, "echo", "caller-jwt", "shout", {"text": "b"})
+        self.assertEqual(len(verify.requests), 1)
+
+    def test_only_routes_that_need_no_database_are_served(self):
+        server, _, _ = self.make()
+        paths = {route.path for route in server.build_app().routes}
+        self.assertLessEqual({"/", "/health", "/tools_config", "/echo", "/echo/llm_tools"}, paths)
+        self.assertFalse({"/vectorize", "/llm_history/save", "/metrics", "/auth/verify"} & paths)
+
+    def test_the_built_in_modules_are_refused(self):
+        message = "MCP_AUTH_URL is for addon-only hosts; query, memory and agent need MongoDB."
+        for modules in (["memory"], ["query"], ["agent", "memory"], None):
+            with self.subTest(modules=modules), patch.dict(os.environ, {"MCP_AUTH_URL": VERIFY_URL}):
+                os.environ.pop("MCP_MODULES", None)
+                with self.assertRaisesRegex(ValueError, message):
+                    DynamicMCPServer(SimpleNamespace(**SETTINGS), modules=modules)
+
+    def test_the_cache_period_comes_from_the_environment(self):
+        for value, expected in (("5", 5), ("0", 0)):
+            with self.subTest(value), patch.dict(os.environ, {"MCP_AUTH_URL": VERIFY_URL, "MCP_AUTH_CACHE_SECONDS": value}):
+                server = DynamicMCPServer(SimpleNamespace(**SETTINGS), modules=[])
+                self.assertEqual(server.auth.identity_store.cache_seconds, expected)
+        with patch.dict(os.environ, {"MCP_AUTH_URL": VERIFY_URL, "MCP_AUTH_CACHE_SECONDS": "soon"}):
+            with self.assertRaisesRegex(ValueError, "MCP_AUTH_CACHE_SECONDS must be a whole number"):
+                DynamicMCPServer(SimpleNamespace(**SETTINGS), modules=[])
+
+
+class VerifyRouteTests(unittest.TestCase):
+    """POST /auth/verify answers with the caller's identity, for hosts that run without a database."""
+
+    def make_client(self, record):
+        server = make_server(["memory"])
+        server._ping_config_db = lambda: None
+        server.store.check_authorization = lambda token: record
+        return TestClient(server.build_app())
+
+    def test_a_valid_token_gets_exactly_the_identity_and_nothing_secret(self):
+        stored = {**AGENT, "_id": "mongo-id", "pvk": KEY, "email": "x@example.com"}
+        with self.make_client((True, stored)) as client:
+            reply = client.post("/auth/verify", headers={"Authorization": "Bearer my-jwt"})
+        self.assertEqual(reply.status_code, 200)
+        self.assertEqual(reply.json(), {"agent_key": "key-1", "agent_name": "tester", "scope": ["read"]})
+        self.assertNotIn(KEY, reply.text)
+        self.assertNotIn("my-jwt", reply.text)
+
+    def test_an_invalid_or_missing_token_gets_a_401(self):
+        with self.make_client((False, None)) as client:
+            self.assertEqual(client.post("/auth/verify", headers=AUTH).status_code, 401)
+            self.assertEqual(client.post("/auth/verify").status_code, 401)
+
+
+class RemoteModuleStartupTests(unittest.TestCase):
+    def build(self, server=None, **env):
+        server = server or make_server(["memory"])
+        server._ping_config_db = lambda: None
+        with patch.dict(os.environ, env):
+            return server.build_app()
+
+    def test_a_valid_setting_starts_the_host(self):
+        self.build(MCP_REMOTE_MODULES="files,reports=http://reports.example", MONGO_MCP_ROOT="http://lb")
+
+    def test_a_malformed_entry_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "MCP_REMOTE_MODULES entry '1files'"):
+            self.build(MCP_REMOTE_MODULES="1files", MONGO_MCP_ROOT="http://lb")
+
+    def test_a_bare_name_with_no_root_is_refused(self):
+        with patch.dict(os.environ):
+            os.environ.pop("MONGO_MCP_ROOT", None)
+            with self.assertRaisesRegex(ValueError, "'files' with no base URL, and MONGO_MCP_ROOT is not set"):
+                self.build(MCP_REMOTE_MODULES="files")
+
+    def test_a_module_this_host_serves_is_refused_by_module_name_and_by_mount(self):
+        with self.assertRaisesRegex(ValueError, "'memory', which this host also serves"):
+            self.build(MCP_REMOTE_MODULES="memory", MONGO_MCP_ROOT="http://lb")
+        with self.assertRaisesRegex(ValueError, "'demo', which this host also serves"):
+            self.build(make_default_server(modules=["query"]), MCP_REMOTE_MODULES="demo", MONGO_MCP_ROOT="http://lb")
+
+
+class RemoteModuleSubAgentTests(unittest.TestCase):
+    """A sub-agent is offered the tools of modules other pods serve and calls them where they live."""
+
+    make_host = StrategyPromptRouteTests.make_host
+    run_strategy = StrategyPromptRouteTests.run_strategy
+
+    ENV = {"MCP_REMOTE_MODULES": "files=https://files.example,reports", "MONGO_MCP_ROOT": "https://mcp.example"}
+    WITH_REMOTE = {**STRATEGY, "payload": {"tools": ["demo_find_items", "files_list_files", "reports_summary"]}}
+
+    def setUp(self):
+        FakeRemoteHost.calls, FakeRemoteHost.replies = [], {}
+        remote_modules.clear_cache()
+        self.addCleanup(remote_modules.clear_cache)
+        env = patch.dict(os.environ, self.ENV)
+        env.start()
+        self.addCleanup(env.stop)
+
+    def serve_tool_lists(self, **replies):
+        def spec(name):
+            schema = {"json": {"type": "object", "properties": {}}}
+            return {"tools": [{"toolSpec": {"name": name, "description": "", "inputSchema": schema}}]}
+
+        http = FakeHttp({
+            "https://files.example/files/llm_tools": spec("list_files"),
+            "https://mcp.example/reports/llm_tools": spec("summary"),
+            **replies,
+        })
+        patcher = patch.object(remote_modules, "_client", http)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return http
+
+    def test_the_strategy_run_offers_the_remote_tools_and_sends_calls_to_their_hosts(self):
+        http = self.serve_tool_lists()
+        _, client = self.make_host(recalled={"strategies": [self.WITH_REMOTE], "count": 1})
+        _, seen = self.run_strategy(client, tool_calls=[
+            ("files_list_files", {"space": "workspace"}), ("reports_summary", {}), ("other_lookup", {"id": 1}),
+        ])
+
+        self.assertEqual(
+            [name for name in seen["tools"] if not name.startswith("memory_")],
+            ["demo_find_items", "files_list_files", "reports_summary"],
+        )
+        self.assertEqual(sorted(http.requests), [
+            ("https://files.example/files/llm_tools", "Bearer t"), ("https://mcp.example/reports/llm_tools", "Bearer t"),
+        ])
+        self.assertEqual(FakeRemoteHost.calls, [
+            ("https://files.example/files/mcp", "list_files", {"space": "workspace"}, "Bearer t"),
+            ("https://mcp.example/reports/mcp", "summary", {}, "Bearer t"),
+            ("https://mcp.example/other/mcp", "lookup", {"id": 1}, "Bearer t"),
+        ])
+
+    def test_a_remote_module_that_cannot_be_reached_is_left_out_and_the_run_goes_on(self):
+        self.serve_tool_lists(**{"https://files.example/files/llm_tools": ConnectionError("refused")})
+        _, client = self.make_host(recalled={"strategies": [self.WITH_REMOTE], "count": 1})
+        with self.assertLogs("dynamic_mcp.remote_modules", "WARNING") as logs:
+            reply, seen = self.run_strategy(client)
+        self.assertEqual(reply.status_code, 200)
+        self.assertEqual(len(logs.records), 1)
+        self.assertEqual(
+            [name for name in seen["tools"] if not name.startswith("memory_")], ["demo_find_items", "reports_summary"],
+        )
+
+
+class RunPromptRemoteToolsTests(unittest.TestCase):
+    def test_run_prompt_adds_the_remote_tools_to_the_sub_agent_catalog(self):
+        remote_modules.clear_cache()
+        self.addCleanup(remote_modules.clear_cache)
+        env = {"MCP_REMOTE_MODULES": "files=https://files.example", "MONGO_MCP_ROOT": "https://mcp.example"}
+        http = FakeHttp({"https://files.example/files/llm_tools": {"tools": [{"toolSpec": {"name": "list_files"}}]}})
+        catalogs = []
+
+        class FakeAgent:
+            def __init__(self, settings, mcp_call_fn, tool_catalog, save_fn=None):
+                catalogs.append([spec["toolSpec"]["name"] for spec in tool_catalog])
+
+            async def run(self, **kwargs):
+                return {"response_text": "done"}
+
+        with patch.dict(os.environ, env), patch.object(remote_modules, "_client", http), \
+                patch("dynamic_mcp.agent.mcp_tools.PromptAgent", FakeAgent):
+            server = make_default_server(modules=["memory", "agent"])
+            server.store.check_authorization = lambda token: (True, dict(INVOKER))
+            server._ping_config_db = lambda: None
+            with TestClient(server.build_app()) as client:
+                status, result = call_tool(client, "agent", "caller-jwt", "run_prompt", {
+                    "prompt": "go", "agent_name": "a", "session_id": "s", "tool_names": [],
+                })
+        self.assertEqual(status, 200, result)
+        self.assertIn("files_list_files", catalogs[0])
+        self.assertEqual(http.requests, [("https://files.example/files/llm_tools", "Bearer caller-jwt")])
 
 
 if __name__ == "__main__":

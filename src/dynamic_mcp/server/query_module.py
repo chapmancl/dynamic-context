@@ -18,6 +18,7 @@ from fastmcp import FastMCP
 from starlette.responses import JSONResponse
 
 from .. import __version__ as MCP_VERSION
+from .. import remote_modules
 from ..addon import AddonInfo
 from ..agent.prompt_agent import PromptAgent
 from ..bedrock_client import ServerBedrockClient
@@ -175,7 +176,12 @@ class QueryModule(ToolModule):
                 headers[CAPTURE_HEADER] = capture_doc_id
                 headers[CAPTURE_TOOL_HEADER] = toolname
             mcp_root = os.environ.get("MONGO_MCP_ROOT", "").rstrip("/")
-            url = f"{mcp_root}/{endpoint_name}/mcp" if mcp_root else f"{base_url}{endpoint_name}/mcp"
+            # A module another pod serves goes to its own base URL; everything else as before.
+            remote_base = remote_modules.base_url_for(endpoint_name)
+            if remote_base:
+                url = f"{remote_base}/{endpoint_name}/mcp"
+            else:
+                url = f"{mcp_root}/{endpoint_name}/mcp" if mcp_root else f"{base_url}{endpoint_name}/mcp"
             cfg = {"url": url, "transport": "http", "headers": headers}
             client = fastmcp.Client({"mcpServers": {endpoint_name: cfg}}, timeout=60)
             last_exc = None
@@ -326,7 +332,7 @@ class QueryModule(ToolModule):
                     agent = PromptAgent(
                         settings=settings,
                         mcp_call_fn=mcp_call_fn,
-                        tool_catalog=self.sub_agent_tools(),
+                        tool_catalog=[*self.sub_agent_tools(), *await remote_modules.toolspecs(jwt)],
                     )
                     result = await agent.run(
                         prompt=f"Carry out the strategy '{strategy_key}' using the context given.",

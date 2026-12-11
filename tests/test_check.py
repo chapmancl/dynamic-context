@@ -164,6 +164,39 @@ class HostCheckTests(unittest.TestCase):
         self.assertEqual(with_domain[3], "PASS data domain: {'domain': 'demo', 'get_collection_info': 'ok'}")
 
 
+class DetachedLocalCheckTests(unittest.TestCase):
+    """A host with MCP_AUTH_URL has no database, embedding or model client to check."""
+
+    def run_local(self, status):
+        lines = []
+        with env(MCP_AUTH_URL="http://lb/auth/verify"), patch.object(check, "module_checks"), \
+                patch("httpx.post", MagicMock(return_value=SimpleNamespace(status_code=status))) as post, \
+                patch.object(check, "check_mongodb") as mongodb, patch.object(check, "check_embedding") as embedding, \
+                patch.object(check, "check_model") as model, patch.object(check, "check_aws") as aws:
+            checker = check.Checker(lines.append)
+            check.local_checks(checker)
+        for skipped in (mongodb, embedding, model, aws):
+            skipped.assert_not_called()
+        return lines, post
+
+    def test_the_database_embedding_and_model_checks_are_skipped_with_a_warning_each(self):
+        lines, _ = self.run_local(401)
+        warned = [line.split(":", 1)[0] for line in lines if line.startswith("WARN")]
+        self.assertEqual(
+            warned, ["WARN aws credentials", "WARN secret store", "WARN mongodb", "WARN embedding model", "WARN model provider"]
+        )
+        self.assertIn("skipped: MCP_AUTH_URL is set", lines[2])
+
+    def test_the_verify_url_must_refuse_a_request_with_no_token(self):
+        lines, post = self.run_local(401)
+        self.assertEqual(lines[-1], "PASS token check: {'url': 'http://lb/auth/verify', 'without a token': '401'}")
+        post.assert_called_once_with("http://lb/auth/verify", timeout=5)
+
+    def test_a_verify_url_that_accepts_it_fails(self):
+        lines, _ = self.run_local(200)
+        self.assertTrue(lines[-1].startswith("FAIL token check: RuntimeError: http://lb/auth/verify answered HTTP 200"))
+
+
 class SetupTokenFileTests(unittest.TestCase):
     def test_the_agent_token_goes_to_the_file_and_not_to_the_screen(self):
         identity = {"created": True, "agent_name": "a", "agent_key": "k", "scope": ["read"], "token": "eyJx.eyJy.z"}
