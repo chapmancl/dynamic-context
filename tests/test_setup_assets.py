@@ -124,8 +124,7 @@ class SetupAssetTests(unittest.TestCase):
         self.assertIn("ARG CLOUD_EXTRA=aws", deps_stage)
         self.assertIn("['optional-dependencies']", deps_stage)
         self.assertEqual(dockerfile.count("FROM deps AS "), 2)
-        # 2 core installs (package-tests, mcp-host) + 1 conditional addon-wheels install in mcp-host.
-        self.assertEqual(dockerfile.count("pip install --no-cache-dir --no-deps"), 3)
+        self.assertEqual(dockerfile.count("pip install --no-cache-dir --no-deps"), 2)
         self.assertEqual(compose.count("CLOUD_EXTRA: ${CLOUD_EXTRA:-aws}"), 2)
 
     def test_removed_settings_modules_are_not_mentioned(self):
