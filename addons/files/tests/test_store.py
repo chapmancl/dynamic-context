@@ -87,6 +87,13 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(page.folders, ["base/sub/"])
         self.assertEqual(page.next, "tok")
 
+    def test_check_bucket_lists_one_key_under_the_prefix(self):
+        store, stub = make_store()
+        stub.add_response("list_objects_v2", {}, {"Bucket": BUCKET, "Prefix": "base/", "MaxKeys": 1})
+        with stub:
+            store.check_bucket("base/")
+        stub.assert_no_pending_responses()
+
     def test_lifecycle_missing_is_empty(self):
         store, stub = make_store()
         stub.add_client_error("get_bucket_lifecycle_configuration",

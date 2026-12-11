@@ -261,7 +261,7 @@ def check_files(env: Mapping[str, str], make_store: Callable[[str], FileStore] =
     results = [CheckResult("files settings", "PASS", f"root s3://{settings.bucket}/{settings.prefix}")]
     store = make_store(settings.bucket)
     try:
-        store.check_bucket()
+        store.check_bucket(settings.prefix)
     except Exception as error:
         results.append(CheckResult("files bucket", "FAIL", f"bucket unreachable or forbidden: {error}"[:300]))
         return results
