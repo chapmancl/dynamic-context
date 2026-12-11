@@ -2,14 +2,12 @@
 
 import asyncio
 import datetime
-import importlib
 import json
 import logging
 import os
 import traceback
 import uuid
 from contextlib import AsyncExitStack, asynccontextmanager
-from importlib.metadata import entry_points
 from typing import Annotated, Any, Dict, Iterable, List, Optional, Tuple
 
 from fastapi import Depends, FastAPI, HTTPException, Request, status
@@ -17,6 +15,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from starlette.responses import JSONResponse
 
 from .. import __version__ as MCP_VERSION
+from ..addon import resolve_module_class, validate_addon
 from ..bedrock_client import ServerBedrockClient
 from ..config_store import ConfigStore
 from ..mongo_token_verifier import MongoTokenVerifier
@@ -27,14 +26,6 @@ from .capture import QueryCaptureMiddleware
 logger = logging.getLogger(__name__)
 
 DEFAULT_MODULES = "query,memory,agent"
-ENTRY_POINT_GROUP = "dynamic_mcp.modules"
-
-# Built-in modules, imported only when enabled so an unused one costs nothing.
-_BUILTIN_MODULES = {
-    "query": "dynamic_mcp.server.query_module:QueryModule",
-    "memory": "dynamic_mcp.server.memory_module:MemoryModule",
-    "agent": "dynamic_mcp.server.agent_module:AgentModule",
-}
 
 _bearer = HTTPBearer()
 _optional_bearer = HTTPBearer(auto_error=False)
@@ -172,21 +163,15 @@ class DynamicMCPServer:
         return self._registry
 
     def _resolve(self, name: str) -> ToolModule:
-        target = _BUILTIN_MODULES.get(name)
-        if target:
-            module_path, _, class_name = target.partition(":")
-            return getattr(importlib.import_module(module_path), class_name)()
-        matches = [ep for ep in entry_points(group=ENTRY_POINT_GROUP) if ep.name == name]
-        if len(matches) != 1:
-            problem = "is provided by more than one installed package" if matches else "is not installed"
-            raise ValueError(
-                f"MCP module '{name}' {problem}. Built-in modules: {sorted(_BUILTIN_MODULES)}; "
-                f"other modules must register in the '{ENTRY_POINT_GROUP}' entry-point group."
-            )
-        return matches[0].load()()
+        return resolve_module_class(name)()
 
     def _load_modules(self) -> None:
-        for module in [*(self._resolve(name) for name in self._enabled), *self._added]:
+        named = [(name, self._resolve(name)) for name in self._enabled]
+        for name, module in named:
+            validate_addon(type(module), name)
+        for module in self._added:
+            validate_addon(type(module))
+        for module in [*(module for _, module in named), *self._added]:
             if module.name in self.modules:
                 raise ValueError(f"MCP module '{module.name}' is enabled more than once.")
             self.modules[module.name] = module

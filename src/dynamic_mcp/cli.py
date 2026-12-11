@@ -13,12 +13,18 @@ from . import setup as setup_command
 
 
 def init(args: argparse.Namespace) -> int:
+    from .addon import addon_env_block, installed_addon_infos
+
     target = Path.cwd() / ".env"
     if target.exists():
         print(f"{target} already exists; not overwriting it.", file=sys.stderr)
         return 1
     template = importlib.resources.files("dynamic_mcp") / "env.example"
-    target.write_text(template.read_text(encoding="utf-8"), encoding="utf-8")
+    text = template.read_text(encoding="utf-8")
+    infos = installed_addon_infos()
+    if infos:
+        text = text.rstrip("\n") + "\n\n" + addon_env_block(infos)
+    target.write_text(text, encoding="utf-8")
     print(f"Wrote {target}. Fill in the values, then run: dynamic-mcp setup")
     return 0
 

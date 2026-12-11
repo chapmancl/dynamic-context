@@ -1,6 +1,5 @@
 """The memory module: the memory tools served at /memory/mcp."""
 
-import inspect
 from typing import Annotated, Any, Dict, List
 
 from fastapi import Depends, FastAPI
@@ -8,22 +7,18 @@ from fastmcp import FastMCP
 from starlette.responses import JSONResponse
 
 from .. import __version__ as MCP_VERSION
+from ..addon import AddonInfo
 from ..memory import get_memory_bedrock_toolspecs, register_memory_tools
-from .base import ToolModule
-
-
-def _accepts(fn, name: str) -> bool:
-    try:
-        params = inspect.signature(fn).parameters
-    except (TypeError, ValueError):
-        return True
-    return name in params or any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values())
+from .base import ToolModule, _accepts
 
 
 class MemoryModule(ToolModule):
     """The persistent memory layer. Needs no data domain, so it can run on its own."""
 
-    name = "memory"
+    info = AddonInfo(
+        name="memory", version=MCP_VERSION, contract_version=1,
+        summary="Persistent memory: sessions, strategies and the schema index.",
+    )
 
     def __init__(self):
         super().__init__()

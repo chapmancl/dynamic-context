@@ -1,27 +1,46 @@
 """Base class for tool modules: one group of MCP tools mounted at /<mount>/mcp."""
 
 import copy
+import inspect
 import logging
 import traceback
-from typing import Annotated, Any, Callable, Dict, List, Optional
+from abc import ABC, abstractmethod
+from typing import Annotated, Any, Callable, ClassVar, Dict, List, Optional
 
 from fastapi import Depends, FastAPI
 from fastmcp import FastMCP
 
+from ..addon import AddonInfo, CheckResult
 from ..tool_gate import SERVER_ARGUMENTS, ToolGateMiddleware
 
 logger = logging.getLogger(__name__)
 
 
-class ToolModule:
-    """A group of MCP tools. Subclass it, set ``name``, and add tools in ``register_tools``.
+def _accepts(fn, name: str) -> bool:
+    """Whether ``fn`` takes a keyword argument called ``name`` (or any keyword arguments)."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return True
+    return name in params or any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values())
+
+
+class ToolModule(ABC):
+    """A group of MCP tools. Subclass it, set ``info``, and add tools in ``register_tools``.
 
     The module's gate only passes tools it exposed, so a tool registered straight on
     ``self.mcp`` without ``self.tool()`` or ``self.expose()`` is neither listed nor callable.
     """
 
-    name = ""  # the key that enables this module in MCP_MODULES
+    info: ClassVar[Optional[AddonInfo]] = None  # the contract; see dynamic_mcp.addon
+    name = ""  # the key that enables this module in MCP_MODULES; set from info
     requires = ()  # names of modules that must be enabled alongside this one
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        if isinstance(cls.__dict__.get("info"), AddonInfo):
+            cls.name = cls.info.name
+            cls.requires = tuple(cls.info.requires)
 
     def __init__(self):
         self.mount = self.name  # URL prefix, and the '<mount>_' prefix on tool names
@@ -43,8 +62,13 @@ class ToolModule:
     def create_gate(self):
         return ToolGateMiddleware(self.mount, allowed=lambda tool_name: tool_name in self.allowed)
 
+    @abstractmethod
     def register_tools(self) -> None:
         """Add this module's tools, normally with the ``self.tool()`` decorator."""
+
+    def check(self, settings) -> List[CheckResult]:
+        """Checks for ``dynamic-mcp check``: connectivity and settings this module needs. Nothing by default."""
+        return []
 
     def tool(self, name: Optional[str] = None, **kwargs):
         """Decorator: register a tool on this module's MCP server and expose it."""
