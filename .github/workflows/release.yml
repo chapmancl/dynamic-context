@@ -1,0 +1,127 @@
+name: release images
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to build, for example v4.0.1
+        required: true
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+  DEPS_IMAGE: ghcr.io/${{ github.repository }}-deps
+  # The published image carries every cloud extra, so one image serves all users.
+  CLOUD_EXTRA: aws,azure
+  PLATFORMS: linux/amd64,linux/arm64
+
+jobs:
+  images:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Version from the tag
+        id: version
+        run: |
+          tag="${{ inputs.tag || github.ref_name }}"
+          version="${tag#v}"
+          package=$(python3 -c "import re; print(re.search(r'__version__ = \"([^\"]+)\"', open('src/dynamic_mcp/__init__.py').read())[1])")
+          if [ "$version" != "$package" ]; then
+            echo "::error::tag $tag does not match __version__ $package"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "minor=${version%.*}" >> "$GITHUB_OUTPUT"
+
+      - name: Dependency layer key
+        id: deps
+        run: |
+          key=$(python3 - <<'EOF'
+          import hashlib, json, os, tomllib
+          project = tomllib.load(open("pyproject.toml", "rb"))["project"]
+          extras = sorted(e.strip() for e in os.environ["CLOUD_EXTRA"].split(",") if e.strip())
+          stage = open("Dockerfile").read().split("\nFROM ")[0]
+          inputs = {
+              "dependencies": project["dependencies"],
+              "extras": {e: project["optional-dependencies"][e] for e in extras},
+              "stage": stage,
+          }
+          print(hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()[:16])
+          EOF
+          )
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Test
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: package-tests
+          build-args: CLOUD_EXTRA=${{ env.CLOUD_EXTRA }}
+          load: true
+          tags: dynamic-mcp-tests:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - run: docker run --rm dynamic-mcp-tests:ci
+
+      - name: Host image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: mcp-host
+          platforms: ${{ env.PLATFORMS }}
+          build-args: CLOUD_EXTRA=${{ env.CLOUD_EXTRA }}
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:${{ steps.version.outputs.version }}
+            ${{ env.IMAGE }}:${{ steps.version.outputs.minor }}
+            ${{ env.IMAGE }}:latest
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.version.outputs.version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Is the dependency image published already
+        id: deps_exists
+        run: |
+          if docker buildx imagetools inspect "$DEPS_IMAGE:${{ steps.deps.outputs.key }}" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Shared dependency layer for test runners on other machines; see the codebase_lane_agents strategy.
+      - name: Dependency image
+        if: steps.deps_exists.outputs.exists != 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: deps
+          platforms: ${{ env.PLATFORMS }}
+          build-args: CLOUD_EXTRA=${{ env.CLOUD_EXTRA }}
+          push: true
+          tags: ${{ env.DEPS_IMAGE }}:${{ steps.deps.outputs.key }}
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          cache-from: type=gha
+
+      - name: Summary
+        run: |
+          {
+            echo "### Images"
+            echo "- \`$IMAGE:${{ steps.version.outputs.version }}\` (also \`${{ steps.version.outputs.minor }}\`, \`latest\`)"
+            echo "- \`$DEPS_IMAGE:${{ steps.deps.outputs.key }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"

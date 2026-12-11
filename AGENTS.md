@@ -38,16 +38,21 @@ that an earlier answer settles.
 | 7 | Which modules should this host serve? | `MCP_MODULES`: `query` (one data domain, named by `MCP_TOOL_NAME`), `memory`, `agent` (needs `memory`). Hosts split across machines set `MONGO_MCP_ROOT` to the address that reaches the others. `IS_LOCAL=true` offers sub-agents only this host's domain; set `false` when strategies use several domains. |
 | 8 | Is a gateway in front of the host that already checks tokens? | `MCP_AUTH_ENABLED=true` (default) checks every token against `agent_identities`. Use `false` only behind such a gateway. |
 | 9 | Demo data or your own? | Demo: load the Atlas sample dataset into the cluster, then use setup's `--load-tools --airbnb-vectors`. Own data: add a tool config document to `mcp_config.mcp_tools`; see [Context Patterns](docs/context-patterns.md) and the seed file `src/dynamic_mcp/setup/seeds/mcp_config.mcp_tools.json`. |
-| 10 | For Docker builds, which extras? | `CLOUD_EXTRA` = `aws` (default), `azure`, or `aws,azure`. Bedrock, IAM auth and Secrets Manager need `aws`; Key Vault needs `azure`. |
+| 10 | Use the published image, or build from source? | Published (default): nothing to build; pin a release with `DYNAMIC_MCP_IMAGE=ghcr.io/chapmancl/dynamic-context:<version>`. It has both the `aws` and `azure` extras. From source (a clone, code changes, or no access to `ghcr.io`): `DYNAMIC_MCP_IMAGE=dynamic-mcp:local`, `CLOUD_EXTRA` = `aws` (default), `azure`, or `aws,azure`, and add `--build` to the first compose command. |
 
 ## The Commands
 
 Run them in this order. The Docker Compose form is shown; with the package
-installed, drop everything before `dynamic-mcp`.
+installed, drop everything before `dynamic-mcp`. With the published image the
+commands pull it; when building from source, add `--build` to the first one
+and again after any code change.
 
 ```bash
 # 1. Write .env from the template, then have the person fill it in.
-dynamic-mcp init        # or: cp src/dynamic_mcp/env.example .env
+dynamic-mcp init        # or, in a clone: cp src/dynamic_mcp/env.example .env
+# Without a clone, published image only:
+#   curl -fsSLO https://raw.githubusercontent.com/chapmancl/dynamic-context/master/docker-compose.yml
+#   docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" -w /work ghcr.io/chapmancl/dynamic-context:latest dynamic-mcp init
 
 # 2. Check the settings and every credential they need.
 docker compose --profile setup run --rm --entrypoint dynamic-mcp setup check
@@ -59,7 +64,7 @@ docker compose --profile setup run --rm setup \
   --load-tools --load-memory --seed-agent --agent-name <name> --token-file /run/tokens/agent
 
 # 4. Start the host, then check it end to end.
-docker compose --profile host up -d --build mcp-host
+docker compose --profile host up -d mcp-host
 docker compose --profile setup run --rm --entrypoint dynamic-mcp setup \
   check --host http://mcp-host:8000 --token-file /run/tokens/agent \
   --strategy airbnb_listing_map_output --context '{"question": "Lofts in Porto with a view"}'
@@ -98,6 +103,9 @@ embedding model, and one model call (`--no-model` skips it).
 After the Docker Compose flow works, `deploy/` puts the same image on EKS Auto
 Mode. Follow [Deploy To EKS](README.md#deploy-to-eks) in the README. On EKS:
 
+- **Image**: `image` in `deploy/app/terraform.tfvars` is the published
+  `ghcr.io/chapmancl/dynamic-context:<version>`, which needs no build or push.
+  Only a build from source goes through the cluster stack's ECR repository.
 - **Settings** go in `env` in `deploy/app/terraform.tfvars`, with the same
   names as `.env`. That file rejects keys that look secret, because Terraform
   state stores every value.

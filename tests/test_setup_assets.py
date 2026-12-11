@@ -99,6 +99,14 @@ class SetupAssetTests(unittest.TestCase):
         self.assertNotIn("COPY setup", dockerfile)
         self.assertIn("profiles: [\"setup\"]", compose)
 
+    def test_setup_and_host_share_the_published_image_and_tests_need_the_dev_profile(self):
+        compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+        image = "image: ${DYNAMIC_MCP_IMAGE:-ghcr.io/chapmancl/dynamic-context:latest}"
+        self.assertEqual(compose.count(image), 2)
+        self.assertIn('entrypoint: ["dynamic-mcp", "setup"]', compose)
+        tests_service = compose.split("package-tests:")[1].split("\n\n")[0]
+        self.assertIn('profiles: ["dev"]', tests_service)
+
     def test_host_runs_the_serve_command_without_settings_modules(self):
         dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
         compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")

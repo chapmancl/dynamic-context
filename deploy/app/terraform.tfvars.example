@@ -1,6 +1,7 @@
 region       = "us-east-2"
 cluster_name = "dynamic-context"
-image        = "<ecr_repository_url>:4.0.1"
+# The published image, or <ecr_repository_url>:4.0.1 for an image built from source.
+image        = "ghcr.io/chapmancl/dynamic-context:4.0.1"
 
 domains = ["AirbnbSearch"]
 

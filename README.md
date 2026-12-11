@@ -102,6 +102,26 @@ need to be installed locally. You need Docker Desktop, a MongoDB Atlas cluster,
 and its credentials in `.env`, in a secret named by `MONGO_CREDS`, or through
 an AWS IAM role (`MONGO_AUTH=aws`).
 
+There are two ways to get the image. Both use the same compose file and
+commands:
+
+- **Published image** (default). Compose pulls
+  `ghcr.io/chapmancl/dynamic-context:latest`, built for every release with the
+  `aws` and `azure` extras for `linux/amd64` and `linux/arm64`. Pin a release
+  with `DYNAMIC_MCP_IMAGE=ghcr.io/chapmancl/dynamic-context:4.0.1` in `.env`.
+  Without a clone you need only `docker-compose.yml` and a `.env`:
+
+  ```bash
+  curl -fsSLO https://raw.githubusercontent.com/chapmancl/dynamic-context/master/docker-compose.yml
+  docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" -w /work ghcr.io/chapmancl/dynamic-context:latest dynamic-mcp init
+  ```
+
+- **Build from source**, in a clone, when you change the code, need other
+  extras, or cannot pull from `ghcr.io`. Set `DYNAMIC_MCP_IMAGE=dynamic-mcp:local`
+  in `.env` so a local build is never mixed up with a pulled release, choose
+  the extras with `CLOUD_EXTRA`, and add `--build` to the first compose command
+  (and after every code change).
+
 ### 1. Configure
 
 Create `.env` from the packaged template, with `dynamic-mcp init` in an
@@ -162,7 +182,8 @@ for the other options.
 ### 3. Start The Host
 
 ```bash
-docker compose --profile host up --build mcp-host
+# Published image; from source, add --build.
+docker compose --profile host up -d mcp-host
 
 # In another terminal: check the running host with the agent token.
 docker compose --profile setup run --rm --entrypoint dynamic-mcp setup \
@@ -213,7 +234,9 @@ cp terraform.tfvars.example terraform.tfvars    # edit: region, vpc_id, secret_a
 terraform init && terraform apply
 $(terraform output -raw kubeconfig_command)
 
-# 2. Build and push the host image, tagged with the release version.
+# 2. The host image. With the published image, set image in step 3 to
+#    ghcr.io/chapmancl/dynamic-context:4.0.1 and skip this step. From source,
+#    build and push to the stack's ECR repository, tagged with the version.
 REPO=$(terraform output -raw ecr_repository_url)
 # From WSL with Docker Desktop, run `export DOCKER_CONFIG=$(mktemp -d)` first: the
 # Windows credential helper rejects ECR logins. Delete that folder after the push.
