@@ -226,13 +226,14 @@ The test image installs the built wheel and does not include the source tree.
 and the checks still run from your machine.
 
 - **`deploy/cluster`** creates an EKS Auto Mode cluster, an ECR repository and
-  a pod IAM role. It uses an existing VPC when you set `vpc_id` and subnet
-  ids, and otherwise creates a VPC with one NAT gateway.
-- **`deploy/app`** runs one pod per data domain (`MCP_MODULES=query`) and one
-  pod for memory and the agent tools. A public load balancer routes
-  `/<Domain>` to its domain pod and everything else to the memory and agent
-  pod. An internal load balancer with the same routes is each pod's
-  `MONGO_MCP_ROOT`, so a sub-agent can call any domain.
+  a pod IAM role, plus the roles and the optional S3 bucket for addons. It uses
+  an existing VPC when you set `vpc_id` and subnet ids, and otherwise creates a
+  VPC with one NAT gateway.
+- **`deploy/app`** runs one pod per data domain (`MCP_MODULES=query`), one
+  pod for memory and the agent tools, and one pod per addon. A public load
+  balancer routes `/<Domain>` to its domain pod and everything else to the
+  memory and agent pod. An internal load balancer with the same routes is each
+  pod's `MONGO_MCP_ROOT`, so a sub-agent can call any domain.
 
 ```bash
 # 1. Cluster, registry and pod role.
@@ -281,6 +282,59 @@ dynamic-mcp check --host $(terraform output -raw public_url) --token-file .token
 
 The public load balancer accepts only `allowed_cidrs`. Set `certificate_arn`
 to serve HTTPS, and keep `MCP_AUTH_ENABLED=true`, the default.
+
+### Addons on EKS
+
+Each addon runs as its own deployment, with its own image, replica count,
+service account and IAM role. `addons = {}`, the default, adds nothing. Add an
+entry to `addons` in `deploy/app/terraform.tfvars` to run one:
+
+```hcl
+addons = {
+  files = {
+    image = "ghcr.io/chapmancl/dynamic-context-files:latest"
+    env   = { FILES_ROOT = "s3://<bucket>/dynamic-context/" }
+  }
+}
+```
+
+- **Names.** An addon name is lowercase letters and digits, starting with a
+  letter. It cannot be `memory`, `agent`, `core` or a data domain's name.
+- **Routing.** `/<addon>` is routed to the addon's pod on both load balancers,
+  ahead of the catch-all. The pod runs as the service account
+  `dynamic-mcp-<addon>`.
+- **No database.** An addon pod gets only `MCP_MODULES` (the entry's `modules`,
+  by default the addon name), `MCP_AUTH_URL`, `AWS_REGION`, `LOG_LEVEL`,
+  `MCP_AUTH_ENABLED=true` and the entry's own `env`. It does not get the shared
+  settings or the secret, so it has no MongoDB, Voyage or model settings and
+  needs no database user in Atlas. It checks tokens through the memory and
+  agent pod: `MCP_AUTH_URL` is that pod's `/auth/verify` on the internal load
+  balancer.
+- **Sub-agents.** The memory and agent pod and the data-domain pods get
+  `MCP_REMOTE_MODULES`, the addon names, so sub-agents are offered the addon's
+  tools.
+- **Sizing.** Each entry sets `replicas` (default 1) and may set `cpu_request`,
+  `memory_request` and `memory_limit`; they default to the stack's values.
+- **Secrets.** `env` refuses keys that look secret, for the reason given above.
+
+An addon pod has no AWS access unless the cluster stack grants it. Do that in
+`deploy/cluster/terraform.tfvars`:
+
+- `addon_roles` maps an addon name to either `policy_json`, which creates a
+  role with that inline policy, or `role_arn`, which binds an existing role.
+  Give one of the two, not both. The role is bound with Pod Identity to the
+  service account `dynamic-mcp-<addon>`, which is how the two stacks line up.
+- `files_addon` does this for the files addon. Set `bucket` to use an existing
+  bucket, or `create_bucket = true` to create a private bucket whose objects
+  under `prefix` (default `dynamic-context/`) expire after `expire_days`
+  (default 30). A bucket this stack creates also aborts incomplete multipart
+  uploads after 7 days. The stack never changes the lifecycle of an existing
+  bucket; set a rule there yourself. The role comes from
+  [addons/files/iam-policy.json.tftpl](addons/files/iam-policy.json.tftpl).
+
+Apply the cluster stack first. Its `files_root` output is the value for
+`FILES_ROOT`, and `addon_role_arns` lists the roles it created. The shared pod
+role gets no S3 permission.
 
 ## Install The Package
 
@@ -424,3 +478,27 @@ app = server.build_app()
 A name that is already registered is rejected, so built-in handlers cannot be
 replaced this way. A function that uses an added step only runs on hosts that
 registered that step.
+
+## Addons
+
+An addon is a tool module shipped as its own package. The host loads it from
+the `dynamic_mcp.modules` entry-point group when `MCP_MODULES` names it, and
+refuses to start if the addon does not meet the contract. To write one, see
+[addons/README.md](addons/README.md).
+
+The core image contains no addon. Each first-party addon has its own image,
+built on the core image of the same release. The files addon, which stores
+files in S3, is `ghcr.io/chapmancl/dynamic-context-files`; see
+[addons/files/README.md](addons/files/README.md). Images are tagged with the
+addon version and `latest`. Use `latest`, or pin a version tag.
+
+There are two ways to run an addon:
+
+- **Its own pod.** Run the addon image with `MCP_MODULES=<addon>`. The pod
+  serves only that module, at `/<addon>/mcp`, and needs no MongoDB settings.
+  Set `MCP_AUTH_URL` to the memory and agent pod's `/auth/verify` so the addon
+  can check tokens. On EKS, `deploy/app` does this for you; see
+  [Addons on EKS](#addons-on-eks).
+- **Inside a host.** Run the addon image in place of the core image and add the
+  addon to `MCP_MODULES` beside the core modules, for example
+  `MCP_MODULES=query,memory,agent,files`.

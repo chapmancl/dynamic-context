@@ -8,10 +8,30 @@ locals {
   # Longer prefixes first: the load balancer matches rules in this order.
   routes = concat(
     [for d in var.domains : { path = "/${d}", host = lower(d) }],
+    [for name in sort(keys(var.addons)) : { path = "/${name}", host = name }],
     [{ path = "/memory", host = "core" }, { path = "/agent", host = "core" }, { path = "/", host = "core" }],
   )
 
+  service_names = merge(
+    { for key, service in kubernetes_service_v1.host : key => service.metadata[0].name },
+    { for key, service in kubernetes_service_v1.addon : key => service.metadata[0].name },
+  )
+
   internal_url = "http://${kubernetes_ingress_v1.internal.status[0].load_balancer[0].ingress[0].hostname}"
+
+  # An addon pod gets only these and its own env. The fixed values win, so an entry cannot turn token checks off.
+  addon_env = {
+    for name, addon in var.addons : name => merge(
+      addon.env,
+      {
+        MCP_MODULES      = coalesce(addon.modules, name)
+        MCP_AUTH_URL     = "${local.internal_url}/auth/verify"
+        AWS_REGION       = var.region
+        LOG_LEVEL        = local.settings.LOG_LEVEL
+        MCP_AUTH_ENABLED = "true"
+      },
+    )
+  }
 
   settings = merge(
     {
@@ -23,6 +43,8 @@ locals {
     var.env,
     # Hosts reach each other's tools through the internal load balancer.
     { MONGO_MCP_ROOT = local.internal_url },
+    # Modules served by other pods, so sub-agents are offered their tools.
+    length(var.addons) == 0 ? {} : { MCP_REMOTE_MODULES = join(",", sort(keys(var.addons))) },
   )
 
   https = var.certificate_arn != null
@@ -195,6 +217,119 @@ resource "kubernetes_service_v1" "host" {
   }
 }
 
+# ── Addons: one deployment, service and service account each ────────────────
+# The service account name is what the cluster stack's addon_roles and
+# files_addon bind a role to. Addon pods read no shared ConfigMap or secret.
+
+resource "kubernetes_service_account_v1" "addon" {
+  for_each = var.addons
+
+  metadata {
+    name      = "dynamic-mcp-${each.key}"
+    namespace = kubernetes_namespace_v1.app.metadata[0].name
+  }
+}
+
+resource "kubernetes_deployment_v1" "addon" {
+  for_each = var.addons
+
+  metadata {
+    name      = "mcp-${each.key}"
+    namespace = kubernetes_namespace_v1.app.metadata[0].name
+    labels    = { app = "mcp-${each.key}" }
+  }
+
+  spec {
+    replicas = each.value.replicas
+
+    selector {
+      match_labels = { app = "mcp-${each.key}" }
+    }
+
+    template {
+      metadata {
+        labels = { app = "mcp-${each.key}" }
+      }
+
+      spec {
+        service_account_name = kubernetes_service_account_v1.addon[each.key].metadata[0].name
+        node_selector        = { "kubernetes.io/arch" = "amd64" }
+
+        container {
+          name  = "mcp-addon"
+          image = each.value.image
+
+          dynamic "env" {
+            for_each = local.addon_env[each.key]
+            content {
+              name  = env.key
+              value = env.value
+            }
+          }
+
+          port {
+            container_port = 8000
+          }
+
+          readiness_probe {
+            http_get {
+              path = "/health"
+              port = 8000
+            }
+            initial_delay_seconds = 10
+            period_seconds        = 10
+            timeout_seconds       = 5
+          }
+
+          liveness_probe {
+            http_get {
+              path = "/health"
+              port = 8000
+            }
+            initial_delay_seconds = 30
+            period_seconds        = 15
+            timeout_seconds       = 5
+          }
+
+          resources {
+            requests = {
+              cpu    = coalesce(each.value.cpu_request, var.cpu_request)
+              memory = coalesce(each.value.memory_request, var.memory_request)
+            }
+            limits = {
+              memory = coalesce(each.value.memory_limit, var.memory_limit)
+            }
+          }
+
+          security_context {
+            allow_privilege_escalation = false
+            capabilities {
+              drop = ["ALL"]
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+resource "kubernetes_service_v1" "addon" {
+  for_each = var.addons
+
+  metadata {
+    name      = "mcp-${each.key}"
+    namespace = kubernetes_namespace_v1.app.metadata[0].name
+  }
+
+  spec {
+    selector = { app = "mcp-${each.key}" }
+    port {
+      port        = 8000
+      target_port = 8000
+    }
+  }
+}
+
 # ── Load balancer classes (EKS Auto Mode) ────────────────────────────────────
 
 resource "kubernetes_manifest" "public_params" {
@@ -279,7 +414,7 @@ resource "kubernetes_ingress_v1" "public" {
             path_type = "Prefix"
             backend {
               service {
-                name = kubernetes_service_v1.host[path.value.host].metadata[0].name
+                name = local.service_names[path.value.host]
                 port {
                   number = 8000
                 }
@@ -316,7 +451,7 @@ resource "kubernetes_ingress_v1" "internal" {
             path_type = "Prefix"
             backend {
               service {
-                name = kubernetes_service_v1.host[path.value.host].metadata[0].name
+                name = local.service_names[path.value.host]
                 port {
                   number = 8000
                 }

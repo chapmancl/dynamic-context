@@ -1,0 +1,24 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ListUnderPrefix",
+      "Effect": "Allow",
+      "Action": "s3:ListBucket",
+      "Resource": "arn:aws:s3:::${bucket}",
+      "Condition": { "StringLike": { "s3:prefix": ["${prefix}*"] } }
+    },
+    {
+      "Sid": "ObjectsUnderPrefix",
+      "Effect": "Allow",
+      "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+      "Resource": "arn:aws:s3:::${bucket}/${prefix}*"
+    },
+    {
+      "Sid": "ReadLifecycle",
+      "Effect": "Allow",
+      "Action": "s3:GetLifecycleConfiguration",
+      "Resource": "arn:aws:s3:::${bucket}"
+    }
+  ]
+}

@@ -23,3 +23,15 @@ env = {
   EMBEDDING_MODEL_ID = "voyage-4"
   # MONGO_CREDS      = "arn:aws:secretsmanager:us-east-2:<account>:secret:<name>"
 }
+
+# Addons, one pod each. An addon pod gets no database or model settings and
+# checks tokens through the memory and agent pod. Its AWS access is the
+# cluster stack's addon_roles or files_addon, bound to dynamic-mcp-<addon>.
+# addons = {
+#   files = {
+#     image = "ghcr.io/chapmancl/dynamic-context-files:latest"
+#     env = {
+#       FILES_ROOT = "s3://<bucket>/dynamic-context/"   # the cluster stack's files_root output
+#     }
+#   }
+# }

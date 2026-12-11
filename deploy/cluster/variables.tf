@@ -69,6 +69,46 @@ variable "bedrock_model_arns" {
   default     = ["*"]
 }
 
+variable "addon_roles" {
+  description = "AWS access for addon pods, by addon name. The pods run as the service account dynamic-mcp-<addon>, which the app stack creates. Give policy_json to create a role with that inline policy, or role_arn to bind an existing role; one of the two, not both. An addon with no entry has no AWS access."
+  type = map(object({
+    policy_json = optional(string)
+    role_arn    = optional(string)
+  }))
+  default = {}
+
+  validation {
+    condition     = alltrue([for name in keys(var.addon_roles) : can(regex("^[a-z][a-z0-9]*$", name)) && !contains(["pod", "node", "cluster"], name)])
+    error_message = "Addon names are lowercase letters and digits starting with a letter, and not pod, node or cluster."
+  }
+
+  validation {
+    condition     = alltrue([for role in values(var.addon_roles) : (role.policy_json != null) != (role.role_arn != null)])
+    error_message = "Each addon_roles entry needs exactly one of policy_json (create a role) or role_arn (bind an existing role)."
+  }
+}
+
+variable "files_addon" {
+  description = "S3 access for the files addon, added to addon_roles as the 'files' role bound to the service account dynamic-mcp-files. Set bucket to use an existing bucket, whose lifecycle is never managed, or create_bucket = true to create a private bucket whose objects under prefix expire after expire_days. null adds nothing."
+  type = object({
+    bucket        = optional(string)
+    create_bucket = optional(bool, false)
+    prefix        = optional(string, "dynamic-context/")
+    expire_days   = optional(number, 30)
+  })
+  default = null
+
+  validation {
+    condition     = var.files_addon == null ? true : (var.files_addon.bucket != null) != var.files_addon.create_bucket
+    error_message = "Set either bucket (an existing bucket) or create_bucket = true, not both and not neither."
+  }
+
+  validation {
+    condition     = var.files_addon == null ? true : var.files_addon.expire_days >= 1
+    error_message = "expire_days must be at least 1."
+  }
+}
+
 variable "ecr_force_delete" {
   description = "Let terraform destroy delete the image repository while it still holds images."
   type        = bool
