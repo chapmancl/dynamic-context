@@ -187,7 +187,7 @@ Token checking on the MCP endpoints has two modes, set by `MCP_AUTH_ENABLED`:
 ### Run The Tests
 
 ```bash
-docker compose run --build --rm package-tests
+docker compose --profile dev run --build --rm package-tests
 ```
 
 The test image installs the built wheel and does not include the source tree.

@@ -1,5 +1,6 @@
 services:
   package-tests:
+    profiles: ["dev"]
     build:
       context: .
       target: package-tests
