@@ -76,7 +76,7 @@ class FakeStore:
             raise Conflict(self.objects[key][1])
         del self.objects[key]
 
-    def check_bucket(self):
+    def check_bucket(self, prefix):
         pass
 
     def lifecycle_rules(self):
@@ -251,9 +251,19 @@ class CheckFilesTests(unittest.TestCase):
         results = check_files({"FILES_ROOT": "s3://bucket"}, make_store=self.store_factory(store))
         self.assertEqual(results[-1].status, "WARN")
 
+    def test_check_lists_under_the_root_prefix(self):
+        seen = []
+
+        class Recording(FakeStore):
+            def check_bucket(self, prefix):
+                seen.append(prefix)
+
+        check_files({"FILES_ROOT": "s3://bucket/team/files"}, make_store=self.store_factory(Recording()))
+        self.assertEqual(seen, ["team/files/"])
+
     def test_fail_when_bucket_unreachable(self):
         class Broken(FakeStore):
-            def check_bucket(self):
+            def check_bucket(self, prefix):
                 raise RuntimeError("403 forbidden")
 
         results = check_files({"FILES_ROOT": "s3://bucket"}, make_store=self.store_factory(Broken()))

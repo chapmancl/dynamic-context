@@ -11,7 +11,7 @@ S3 file tools for the dynamic-context host. Each caller reads and writes only it
 | `FILES_MAX_READ_BYTES` | no | 262144 | Most text one read returns. Longer reads are cut and marked `truncated`. |
 | `FILES_MAX_EDIT_BYTES` | no | 5242880 | Largest object a write, edit, copy or line read handles. |
 
-The addon needs these S3 permissions: `s3:ListBucket`, `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`, `s3:GetBucketLocation` and `s3:GetLifecycleConfiguration`. See [iam-policy.json.tftpl](iam-policy.json.tftpl) for the policy template.
+The addon needs these S3 permissions: `s3:ListBucket`, `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject` and `s3:GetLifecycleConfiguration`. `s3:ListBucket` may be limited to the root prefix with an `s3:prefix` condition, as in the template. See [iam-policy.json.tftpl](iam-policy.json.tftpl) for the policy template.
 
 ## Tools
 

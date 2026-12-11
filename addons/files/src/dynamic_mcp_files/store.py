@@ -56,7 +56,7 @@ class FileStore(Protocol):
 
     def delete(self, key: str, *, if_match: Optional[str] = None) -> None: ...
 
-    def check_bucket(self) -> None: ...
+    def check_bucket(self, prefix: str) -> None: ...
 
     def lifecycle_rules(self) -> List[Dict[str, Any]]: ...
 
@@ -166,8 +166,9 @@ class S3Store:
                 raise NotFound(key) from None
             raise
 
-    def check_bucket(self) -> None:
-        self.s3.head_bucket(Bucket=self.bucket)
+    def check_bucket(self, prefix: str) -> None:
+        # A list under the root prefix is what the IAM policy allows; head_bucket carries no prefix and is denied.
+        self.s3.list_objects_v2(Bucket=self.bucket, Prefix=prefix, MaxKeys=1)
 
     def lifecycle_rules(self) -> List[Dict[str, Any]]:
         try:
