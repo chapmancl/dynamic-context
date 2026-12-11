@@ -13,4 +13,20 @@ name   = "dynamic-context"
 # Secrets Manager secrets the pods may read for MONGO_CREDS.
 # secret_arns = ["arn:aws:secretsmanager:us-east-2:<account>:secret:<name>-??????"]
 
+# Addons run as their own pods; see addons in the app stack. An addon pod has no
+# AWS access unless it has an entry here, bound to the service account
+# dynamic-mcp-<addon>. Give policy_json to create a role, or role_arn to bind one.
+# addon_roles = {
+#   reports = { role_arn = "arn:aws:iam::<account>:role/<role>" }
+# }
+
+# S3 access for the files addon. Use an existing bucket, or let this stack create
+# a private one that expires files under prefix. Set one of bucket or create_bucket.
+# files_addon = {
+#   bucket = "<existing-bucket>"
+#   # create_bucket = true
+#   # prefix        = "dynamic-context/"
+#   # expire_days   = 30
+# }
+
 # tags = { project = "dynamic-context" }

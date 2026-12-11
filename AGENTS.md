@@ -39,6 +39,7 @@ that an earlier answer settles.
 | 8 | Is a gateway in front of the host that already checks tokens? | `MCP_AUTH_ENABLED=true` (default) checks every token against `agent_identities`. Use `false` only behind such a gateway. |
 | 9 | Demo data or your own? | Demo: load the Atlas sample dataset into the cluster, then use setup's `--load-tools --airbnb-vectors`. Own data: add a tool config document to `mcp_config.mcp_tools`; see [Context Patterns](docs/context-patterns.md) and the seed file `src/dynamic_mcp/setup/seeds/mcp_config.mcp_tools.json`. |
 | 10 | Use the published image, or build from source? | Published (default): nothing to build; pin a release with `DYNAMIC_MCP_IMAGE=ghcr.io/chapmancl/dynamic-context:<version>`. It has both the `aws` and `azure` extras. From source (a clone, code changes, or no access to `ghcr.io`): `DYNAMIC_MCP_IMAGE=dynamic-mcp:local`, `CLOUD_EXTRA` = `aws` (default), `azure`, or `aws,azure`, and add `--build` to the first compose command. |
+| 11 | Any addons? Default none. | Locally: `DYNAMIC_MCP_IMAGE` = the addon's image, for the files addon `ghcr.io/chapmancl/dynamic-context-files:latest`; `MCP_MODULES` with the addon added, for example `query,memory,agent,files`; and the addon's settings, for the files addon `FILES_ROOT=s3://<bucket>/<prefix>/`. On EKS: an entry in `addons` in `deploy/app/terraform.tfvars`, and `files_addon` (or `addon_roles`) in `deploy/cluster/terraform.tfvars` for its AWS access. See [Addons](README.md#addons) and [Addons on EKS](README.md#addons-on-eks). |
 
 ## The Commands
 
@@ -97,6 +98,9 @@ embedding model, and one model call (`--no-model` skips it).
 | A strategy run passes but its answer reports a failed search | The check passes when the run completes. | Read the pod logs; a `401` from Voyage means the key did not reach the pods. |
 | AWS CLI or Terraform: `permission denied` on `~/.aws/sso/cache` | A container from an older compose file rewrote the SSO cache as root. | Delete that cache file, run `aws sso login`; compose now mounts `~/.aws` read-only. |
 | `docker login` to ECR fails with `The stub received bad data` | Docker Desktop's Windows credential helper, from WSL. | Log in with a temporary `DOCKER_CONFIG` folder (see the README). |
+| `MCP module 'files' is not installed` | The image is the core image, which carries no addon, or the name in `MCP_MODULES` is misspelled. | Run the addon's image (`DYNAMIC_MCP_IMAGE=ghcr.io/chapmancl/dynamic-context-files:latest`) and check the name. |
+| `targets addon contract N; this host runs contract M` | The addon image was built on a core image with a different addon contract. | Use the addon image and the core image from the same release, or pin both to one version. |
+| An addon pod rejects every token, or its log shows an error reaching `MCP_AUTH_URL` | The pod cannot reach the memory and agent pod's `/auth/verify` through the internal load balancer. | Check that `MCP_AUTH_URL` ends in `/auth/verify`, that the memory and agent pod is running, and that the internal load balancer is up. |
 
 ## Deploying
 
@@ -119,6 +123,12 @@ Mode. Follow [Deploy To EKS](README.md#deploy-to-eks) in the README. On EKS:
   Atlas.
 - **Network access**: the pods reach Atlas from the NAT addresses
   (`nat_public_ips`), which must be on the Atlas IP access list.
+- **Addons** each run as their own pod from `addons` in
+  `deploy/app/terraform.tfvars`, with no database settings and no Atlas role.
+  Their AWS access comes from `files_addon` or `addon_roles` in the cluster
+  stack, bound to the service account `dynamic-mcp-<addon>`. Apply the cluster
+  stack first and copy its `files_root` output into the files entry's
+  `FILES_ROOT`. Never put a secret in an addon's `env`.
 - **Check** the result with `dynamic-mcp check --host <public_url> --domain
   <Domain>`. On EKS `/tools_config` is answered by the memory pod, so name the
   domain to check. Setup still runs from the person's machine.

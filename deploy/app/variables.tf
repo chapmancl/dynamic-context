@@ -52,6 +52,35 @@ variable "env" {
   }
 }
 
+variable "addons" {
+  description = "Addons, one pod each, by addon name. Each gets its own image, replicas and service account dynamic-mcp-<addon> (the cluster stack's addon_roles and files_addon grant its AWS access), and is routed at /<addon>. An addon pod gets no database, embedding or model settings: it checks tokens through the memory and agent pod. env holds the addon's own settings, for example FILES_ROOT; it refuses keys that look secret. modules defaults to the addon name."
+  type = map(object({
+    image          = string
+    replicas       = optional(number, 1)
+    modules        = optional(string)
+    env            = optional(map(string), {})
+    cpu_request    = optional(string)
+    memory_request = optional(string)
+    memory_limit   = optional(string)
+  }))
+  default = {}
+
+  validation {
+    condition     = alltrue([for name in keys(var.addons) : can(regex("^[a-z][a-z0-9]*$", name))])
+    error_message = "Addon names are lowercase letters and digits starting with a letter, because they name Kubernetes objects."
+  }
+
+  validation {
+    condition     = length(setintersection(keys(var.addons), concat(["memory", "agent", "core"], [for d in var.domains : lower(d)]))) == 0
+    error_message = "An addon name cannot be memory, agent, core or the name of a data domain."
+  }
+
+  validation {
+    condition     = length([for name, addon in var.addons : name if length([for k in keys(addon.env) : k if can(regex("(PASSWORD|API_KEY|SECRET|TOKEN)", upper(k)))]) > 0]) == 0
+    error_message = "Keys that look secret (PASSWORD, API_KEY, SECRET, TOKEN) do not belong in an addon's env, which is stored in Terraform state."
+  }
+}
+
 variable "secret_name" {
   description = "Kubernetes secret this stack creates from the secret settings in secrets_file."
   type        = string

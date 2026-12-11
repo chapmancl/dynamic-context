@@ -10,5 +10,8 @@ output "internal_url" {
 
 output "hosts" {
   description = "Each deployment and the modules it serves."
-  value       = { for k, v in local.hosts : "mcp-${k}" => v.tool == "" ? v.modules : "${v.modules} (${v.tool})" }
+  value = merge(
+    { for k, v in local.hosts : "mcp-${k}" => v.tool == "" ? v.modules : "${v.modules} (${v.tool})" },
+    { for k, v in local.addon_env : "mcp-${k}" => "${v.MCP_MODULES} (addon)" },
+  )
 }
