@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from dynamic_mcp import cli
@@ -45,6 +46,22 @@ class CommandLineTests(unittest.TestCase):
             result = run_command("init", cwd=folder)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual((Path(folder) / ".env").read_text(encoding="utf-8"), template)
+
+    def test_init_appends_installed_addon_settings(self):
+        from dynamic_mcp.addon import AddonInfo, Setting
+
+        info = AddonInfo(name="files", version="0.1", contract_version=1, summary="Files.",
+                         settings=(Setting("FILES_BUCKET", "Bucket."),))
+        with tempfile.TemporaryDirectory() as folder, patch("dynamic_mcp.addon.installed_addon_infos", return_value=[info]):
+            cwd = os.getcwd()
+            os.chdir(folder)
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(cli.init(SimpleNamespace()), 0)
+            finally:
+                os.chdir(cwd)
+            text = (Path(folder) / ".env").read_text(encoding="utf-8")
+        self.assertIn("FILES_BUCKET=  # Bucket.", text)
 
     def test_init_refuses_to_overwrite_an_existing_env_file(self):
         with tempfile.TemporaryDirectory() as folder:

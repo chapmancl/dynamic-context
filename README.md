@@ -12,6 +12,13 @@ agents two things over the Model Context Protocol:
 The Python package in this repository is `dynamic-mcp`, imported as
 `dynamic_mcp`.
 
+## Tool Modules
+
+The host serves the built-in modules `query`, `memory` and `agent`. Other
+modules ship as addons, installed from the `dynamic_mcp.modules` entry-point
+group. Each addon declares an `AddonInfo` and is validated at startup. See
+[addons/README.md](addons/README.md) for the contract.
+
 > This project continues
 > [MongoMCP](https://github.com/chapmancl/mongo-examples/tree/main/MongoMCP)
 > from the `mongo-examples` repository. Version 4.0.0 is its first release as

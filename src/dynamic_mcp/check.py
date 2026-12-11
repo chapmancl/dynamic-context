@@ -35,6 +35,10 @@ class Checker:
         text = re.sub(r"eyJ[\w-]+\.[\w-]+\.[\w-]+", "<token>", text)
         return re.sub(r"\b\d{12}\b", "<account>", text)[:500]
 
+    def record(self, outcome: str, name: str, detail: Any) -> None:
+        self.counts[outcome] += 1
+        self.out(f"{outcome} {name}: {self.scrub(detail)}")
+
     def run(self, name: str, check: Callable[[], Any]) -> bool:
         try:
             outcome, detail = "PASS", check()
@@ -42,8 +46,7 @@ class Checker:
             outcome, detail = "WARN", finding
         except Exception as error:
             outcome, detail = "FAIL", f"{type(error).__name__}: {error}"
-        self.counts[outcome] += 1
-        self.out(f"{outcome} {name}: {self.scrub(detail)}")
+        self.record(outcome, name, detail)
         return outcome != "FAIL"
 
     def summary(self) -> int:
@@ -90,6 +93,30 @@ def needs_aws(settings) -> bool:
         or not settings.EMBEDDING_MODEL_ID.startswith("voyage-")
         or (bool(settings.mongo_creds) and _store_name(settings.mongo_creds) == "aws")
     )
+
+
+def module_checks(checker: Checker, settings) -> None:
+    """Each enabled module must pass the addon contract; then its own checks run."""
+    from .addon import resolve_module_class, validate_addon
+    from .server.app import DEFAULT_MODULES
+
+    names = [name.strip() for name in (os.getenv("MCP_MODULES") or DEFAULT_MODULES).split(",") if name.strip()]
+    for name in names:
+        found: Dict[str, Any] = {}
+
+        def load(name=name):
+            module_cls = resolve_module_class(name)
+            info = validate_addon(module_cls, name)
+            for setting in info.settings:
+                if setting.secret and os.getenv(setting.name):
+                    checker.secrets.add(os.environ[setting.name])
+            found["results"] = module_cls().check(settings)
+            return f"{info.name} {info.version}, contract {info.contract_version}"
+
+        if not checker.run(f"module {name}", load):
+            continue
+        for result in found["results"]:
+            checker.record(result.status, f"{name} {result.name}", result.detail)
 
 
 def check_aws(settings) -> Dict[str, str]:
@@ -170,6 +197,7 @@ def local_checks(checker: Checker, model: bool = True) -> None:
     settings = load_settings()
     if not checker.run("settings", lambda: check_settings(settings)):
         return
+    module_checks(checker, settings)
     if needs_aws(settings):
         checker.run("aws credentials", lambda: check_aws(settings))
     if settings.mongo_creds:

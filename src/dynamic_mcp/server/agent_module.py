@@ -2,6 +2,8 @@
 
 from typing import Any, Dict, List
 
+from .. import __version__ as MCP_VERSION
+from ..addon import AddonInfo
 from ..agent.external_api import register_external_api_tools
 from ..agent.function_builder import register_function_builder_tools
 from ..agent.mcp_tools import get_agent_bedrock_toolspecs, register_agent_tools
@@ -12,9 +14,12 @@ from .base import ToolModule
 class AgentModule(ToolModule):
     """Serves run_prompt, the query-function builder and the external-API readers at /agent/mcp."""
 
-    name = "agent"
-    # Sub-agents record their status in memory.
-    requires = ("memory",)
+    info = AddonInfo(
+        name="agent", version=MCP_VERSION, contract_version=1,
+        summary="Sub-agent orchestration, query-function builder and external-API readers.",
+        requires=("memory",),
+        scopes=("invoke", "fn_define", "fn_publish"),
+    )
 
     def register_tools(self) -> None:
         server = self.server

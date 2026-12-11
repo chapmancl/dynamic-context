@@ -16,6 +16,7 @@ import fastmcp
 from fastapi.testclient import TestClient
 
 import dynamic_mcp
+from dynamic_mcp.addon import AddonInfo
 from dynamic_mcp.agent import PromptAgent
 from dynamic_mcp.bedrock_client import BedrockClient, ServerBedrockClient
 from dynamic_mcp.config_store import ConfigStore
@@ -83,7 +84,7 @@ def make_default_server(config=DOMAIN_CONFIG, modules=("query", "memory", "agent
 
 
 class EchoModule(ToolModule):
-    name = "echo"
+    info = AddonInfo(name="echo", version="0.1", contract_version=1, summary="Test module.")
 
     def register_tools(self):
         @self.tool()

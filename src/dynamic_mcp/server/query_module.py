@@ -18,6 +18,7 @@ from fastmcp import FastMCP
 from starlette.responses import JSONResponse
 
 from .. import __version__ as MCP_VERSION
+from ..addon import AddonInfo
 from ..agent.prompt_agent import PromptAgent
 from ..bedrock_client import ServerBedrockClient
 from ..memory import get_memory_bedrock_toolspecs
@@ -39,7 +40,10 @@ def _request_id(request: Request) -> str:
 class QueryModule(ToolModule):
     """Serves one data domain's tools at /<MCP_TOOL_NAME>/mcp, driven by its MongoDB config."""
 
-    name = "query"
+    info = AddonInfo(
+        name="query", version=MCP_VERSION, contract_version=1,
+        summary="One data domain's config-driven MongoDB query tools, named by MCP_TOOL_NAME.",
+    )
 
     def setup(self, server) -> None:
         settings = server.settings
