@@ -18,4 +18,5 @@ htmlcov/
 *.tfstate.*
 *.tfvars
 *.tfplan
+tfplan
 .vscode/
