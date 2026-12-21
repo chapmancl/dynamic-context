@@ -181,11 +181,24 @@ record of what changed.
   `payload.tools` as the tool list, so no recall call is spent. The body
   carries the `context` to work on. The tools can belong to any data domain;
   a call to a domain on another host goes over HTTP through `MONGO_MCP_ROOT`.
+- **A result can skip the model.** In a run the host starts
+  (`POST /<domain>/prompt/<strategy_key>` or `run_prompt`), a model can pass
+  `bypass=true` on a tool that returns a large or visual result, such as a map.
+  The run keeps the full result in an `artifacts` list on its output, which is
+  the reply of the route and part of the run's `llm_history` record. The model
+  receives only an acknowledgment with the item count and the result's
+  `summary` object, if it has one. An error result always goes to the model.
+  `run_prompt` replies with only the number of artifacts, because its reply goes
+  to the caller's model. The memory and agent tools are never bypassed. On a
+  plain MCP call the host accepts `bypass` and ignores it, since the only
+  channel back to the caller is its model; a web UI that strips the flag itself
+  keeps its own rendering path.
 - **A strategy can extend another.** With `payload.extends`, recall adds the
   parent's playbook to the result.
 
 Versioning, recall, and `get_instructions` are **implemented** in
 `memory/memservice.py`, and the run-by-key route in `server/query_module.py`.
+Bypass is **implemented** in `agent/bypass.py` and `agent/prompt_agent.py`.
 Setup can load thirteen seed strategies, including
 `master_instructions`, `strategy_authoring_guide`, `strategy_governance`,
 `strategy_not_found_fallback`, `recall_failure_escalation`, and

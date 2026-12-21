@@ -4,6 +4,7 @@ import inspect
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 from ..bedrock_client import ServerBedrockClient
+from .bypass import bypass_dispatcher, offer_bypass
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +73,7 @@ class PromptAgent:
         """The catalog narrowed to the named tools; the memory tools are always kept.
 
         Names are '<endpoint>_<tool>', as in the catalog. '<endpoint>.<tool>' is accepted too.
+        Each tool but the memory and agent tools is offered the optional ``bypass`` flag.
         """
         if not tool_names:
             logger.warning(
@@ -79,7 +81,7 @@ class PromptAgent:
                 "Parent LLM should supply tool_names from strategy_recall.",
                 len(self._tool_catalog),
             )
-            return self._tool_catalog
+            return [offer_bypass(tool) for tool in self._tool_catalog]
 
         wanted = {name.replace(".", "_", 1) for name in tool_names}
         names = [t.get("toolSpec", {}).get("name", "") for t in self._tool_catalog]
@@ -94,10 +96,7 @@ class PromptAgent:
                 unmatched,
             )
 
-        return filtered
-
-    # ------------------------------------------------------------------
-    # Run
+        return [offer_bypass(tool) for tool in filtered]
     # ------------------------------------------------------------------
 
     async def run(
@@ -114,7 +113,10 @@ class PromptAgent:
     ) -> Dict[str, Any]:
         """Execute a Bedrock invoke loop and return the result as a dict.
 
-        Shape: ``{"response_text": "...", "usage": {...}, "error"?: "..."}``
+        Shape: ``{"response_text": "...", "usage": {...}, "artifacts"?: [...], "error"?: "..."}``
+
+        ``artifacts`` holds the full results of tool calls the model made with ``bypass=true``; the
+        model itself only received an acknowledgment for each.
 
         Parameters
         ----------
@@ -202,7 +204,8 @@ class PromptAgent:
         if system_instructions:
             sub_agent_system.insert(0, {"text": system_instructions})
         client.system = sub_agent_system
-        client.configure_tools(filtered_tools, self._mcp_call)
+        artifacts: List[Dict[str, Any]] = []
+        client.configure_tools(filtered_tools, bypass_dispatcher(self._mcp_call, artifacts))
 
         # --- 3b. Save initial snapshot (before invoke — no usage/history/stats yet) ---
         _doc_id: Optional[str] = None
@@ -239,6 +242,8 @@ class PromptAgent:
             logger.error("[PromptAgent] invoke failed: %s", invoke_err)
             output["error"] = str(invoke_err)
 
+        if artifacts:
+            output["artifacts"] = artifacts
         if memory_id:
             output["memory_id"] = memory_id
         if session_id:

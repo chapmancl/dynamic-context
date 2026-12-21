@@ -18,6 +18,18 @@ _HIDDEN_PARAMS = ("agent_id",)
 # Set by the server only: a caller-sent 'token' would be trusted for identity and scopes.
 SERVER_ARGUMENTS = ("token", "agent_id")
 
+# Flags a caller may send that the host ignores on a tool call. A host-run agent acts on 'bypass' itself,
+# before the call, and a plain MCP call has no channel to the caller except its model.
+IGNORED_ARGUMENTS = ("bypass",)
+
+
+def caller_arguments(arguments) -> dict:
+    """The arguments a call may pass on to its tool: the server's own and the ignored flags are dropped."""
+    return {
+        key: value for key, value in (arguments or {}).items()
+        if key not in SERVER_ARGUMENTS and key not in IGNORED_ARGUMENTS
+    }
+
 
 class ToolGateMiddleware(Middleware):
     """Blocks calls to tools that are not allowed, prepares arguments, and logs call timing.
@@ -55,9 +67,7 @@ class ToolGateMiddleware(Middleware):
                 logger.warning(f"on_call_tool: blocking call to unconfigured tool '{tool_name}'")
                 raise PermissionError(self.not_available(tool_name))
             supplied = context.message.arguments or {}
-            args = self.prepare_arguments(
-                tool_name, {key: value for key, value in supplied.items() if key not in SERVER_ARGUMENTS},
-            )
+            args = self.prepare_arguments(tool_name, caller_arguments(supplied))
             context.message.arguments = args
             logger.debug("on_call_tool: prepared args for %r => %r", tool_name, args)
         call_started = time.monotonic()

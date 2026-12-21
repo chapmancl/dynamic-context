@@ -524,9 +524,12 @@ def register_agent_tools(
             return {"status": "orphaned", "message": "MCP session closed by client; result saved to llm_history."}
 
         # Return only what the parent LLM needs — omit prompt/history/usage/stats.
-        output: Dict[str, str] = {"response_text": result.get("response_text", "")}
+        output: Dict[str, Any] = {"response_text": result.get("response_text", "")}
         if result.get("error"):
             output["error"] = result["error"]
+        if result.get("artifacts"):
+            # This reply goes to the caller's model, so the full results stay on the run's llm_history record.
+            output["artifacts"] = {"count": len(result["artifacts"]), "saved_to": "llm_history"}
         return output
 
     return {"run_prompt": run_prompt}

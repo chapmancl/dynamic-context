@@ -184,6 +184,17 @@ class SubAgentToolsAndModelClientTests(unittest.IsolatedAsyncioTestCase):
         agent = PromptAgent(settings=None, mcp_call_fn=None, tool_catalog=CATALOG)
         self.assertEqual(tool_names(agent._build_tool_config(["find_items"])), ["memory_recall"])
 
+    def test_a_sub_agent_is_offered_bypass_on_domain_tools_but_not_on_memory_tools(self):
+        catalog = [
+            {"toolSpec": {"name": name, "inputSchema": {"json": {"type": "object", "properties": {}}}}}
+            for name in ("demo_find_items", "memory_recall")
+        ]
+        tools = PromptAgent(settings=None, mcp_call_fn=None, tool_catalog=catalog)._build_tool_config(None)
+
+        offered = {tool["toolSpec"]["name"]: "bypass" in tool["toolSpec"]["inputSchema"]["json"]["properties"] for tool in tools}
+        self.assertEqual(offered, {"demo_find_items": True, "memory_recall": False})
+        self.assertEqual(catalog[0]["toolSpec"]["inputSchema"]["json"]["properties"], {})
+
     async def test_text_reply_separates_tagged_json_from_the_answer(self):
         client = ServerBedrockClient(SimpleNamespace(**SETTINGS))
         reply = {
@@ -221,6 +232,14 @@ class ExtensionModuleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.server.call_prefixed(None, "echo_shout", {"text": "hi"}), (True, {"text": "HI"}))
         self.assertEqual(await self.server.call_prefixed(None, "echo_unexposed", {}), (False, None))
         self.assertEqual(await self.server.call_prefixed(None, "other_shout", {}), (False, None))
+
+    async def test_the_bypass_flag_is_accepted_and_ignored_on_every_kind_of_call(self):
+        async with fastmcp.Client(self.echo.mcp) as client:
+            result = await client.call_tool("shout", {"text": "hi", "bypass": True})
+        self.assertEqual(result.data, {"text": "HI"})
+        self.assertEqual(
+            await self.server.call_prefixed(None, "echo_shout", {"text": "hi", "bypass": True}), (True, {"text": "HI"})
+        )
 
 
 class DefaultModulesTests(unittest.IsolatedAsyncioTestCase):
@@ -416,6 +435,28 @@ class StrategyPromptRouteTests(unittest.TestCase):
         self.assertEqual(
             FakeRemoteHost.calls, [("https://mcp.example/other/mcp", "lookup", {"id": 1}, "Bearer t")]
         )
+
+    def test_a_bypassed_result_goes_to_the_reply_and_the_history_and_not_to_the_model(self):
+        server, client = self.make_host()
+        render = {"jsonDataType": "geospatial_scatter", "markers": [{"id": 1}, {"id": 2}], "summary": {"total": 2}}
+        FakeRemoteHost.replies = {"lookup": json.dumps({"results": [render], "count": 1})}
+
+        reply, seen = self.run_strategy(client, tool_calls=[("other_lookup", {"id": 1, "bypass": True})])
+
+        ack = json.loads(seen["tool_results"][0])
+        self.assertEqual((ack["status"], ack["count"], ack["summary"]), ("bypassed", 2, {"total": 2}))
+        self.assertNotIn("markers", seen["tool_results"][0])
+        self.assertEqual(
+            FakeRemoteHost.calls, [("https://mcp.example/other/mcp", "lookup", {"id": 1}, "Bearer t")]
+        )
+        artifacts = [{"tool": "other_lookup", "data": render}]
+        self.assertEqual(reply.json()["artifacts"], artifacts)
+        self.assertEqual(server.store.save_llm_conversation.call_args.args[0]["artifacts"], artifacts)
+
+    def test_a_run_that_bypasses_nothing_has_no_artifacts(self):
+        _, client = self.make_host()
+        reply, _ = self.run_strategy(client, tool_calls=[("other_lookup", {"id": 1})])
+        self.assertNotIn("artifacts", reply.json())
 
     def test_a_host_with_only_a_data_domain_reads_the_strategy_from_the_memory_host(self):
         _, client = self.make_host(modules=["query"])
@@ -801,6 +842,26 @@ class RunPromptRemoteToolsTests(unittest.TestCase):
         self.assertEqual(status, 200, result)
         self.assertIn("files_list_files", catalogs[0])
         self.assertEqual(http.requests, [("https://files.example/files/llm_tools", "Bearer caller-jwt")])
+
+    def test_run_prompt_tells_its_caller_how_many_artifacts_were_kept_but_does_not_return_them(self):
+        class FakeAgent:
+            def __init__(self, settings, mcp_call_fn, tool_catalog, save_fn=None):
+                pass
+
+            async def run(self, **kwargs):
+                return {"response_text": "done", "artifacts": [{"tool": "demo_map", "data": {"markers": [1, 2, 3]}}]}
+
+        with patch.dict(os.environ, {"MONGO_MCP_ROOT": "https://mcp.example"}), \
+                patch("dynamic_mcp.agent.mcp_tools.PromptAgent", FakeAgent):
+            server = make_default_server(modules=["memory", "agent"])
+            server.store.check_authorization = lambda token: (True, dict(INVOKER))
+            server._ping_config_db = lambda: None
+            with TestClient(server.build_app()) as client:
+                status, result = call_tool(client, "agent", "caller-jwt", "run_prompt", {
+                    "prompt": "go", "agent_name": "a", "session_id": "s", "tool_names": [],
+                })
+        self.assertEqual(status, 200, result)
+        self.assertEqual(result, {"response_text": "done", "artifacts": {"count": 1, "saved_to": "llm_history"}})
 
 
 if __name__ == "__main__":

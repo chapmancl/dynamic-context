@@ -11,7 +11,7 @@ from fastapi import Depends, FastAPI
 from fastmcp import FastMCP
 
 from ..addon import AddonInfo, CheckResult
-from ..tool_gate import SERVER_ARGUMENTS, ToolGateMiddleware
+from ..tool_gate import ToolGateMiddleware, caller_arguments
 
 logger = logging.getLogger(__name__)
 
@@ -108,7 +108,7 @@ class ToolModule(ABC):
         if fn is None:
             return {"error": f"Unknown tool: {tool_name}"}
         try:
-            kwargs = {key: value for key, value in arguments.items() if key not in SERVER_ARGUMENTS}
+            kwargs = caller_arguments(arguments)
             return await fn(**self.prepare_call(token, tool_name, kwargs))
         except Exception as e:
             logger.error(f"Tool handler error for {tool_name}: {e}")

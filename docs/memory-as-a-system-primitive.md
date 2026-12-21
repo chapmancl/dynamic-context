@@ -307,7 +307,9 @@ references `{{listing_ids}}` inside a normal `$match`. The heavy work stays in
 the database. The vector rank is preserved through the aggregation with
 `$indexOfArray`, so ANN order survives a stage that would otherwise lose it.
 When the function is called with `bypass`, the map renders straight to the UI
-and only the compact summary returns to the model. That is the token-economy
+and only the compact summary returns to the model. In a run the host starts,
+the render document goes to the run's `artifacts` and its `llm_history` record
+instead. That is the token-economy
 claim from earlier, running as plumbing rather than as an assertion. The
 single-agent behavioral interface and the compiled query function are the same
 idea at two altitudes.

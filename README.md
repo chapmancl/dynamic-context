@@ -401,7 +401,9 @@ and the other domains when it runs a strategy with
 
 Subclass `ToolModule` and register tools with `self.tool()`. The module's gate
 only serves tools registered that way. Arguments named `token` or `agent_id`
-are reserved for the server and are dropped from incoming calls.
+are reserved for the server and are dropped from incoming calls. So is
+`bypass`, which the host accepts and ignores on a tool call (see
+[Context Patterns](docs/context-patterns.md)).
 
 ```python
 from dynamic_mcp.server import ToolModule
