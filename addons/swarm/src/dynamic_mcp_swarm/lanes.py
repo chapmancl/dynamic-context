@@ -16,10 +16,10 @@ Visibility and ownership:
   returns the existing lane (in both swarm_lane_state and memory) unchanged;
   the same natural key with a different spec is a conflict, never a silent
   overwrite or a duplicate memory document.
-- lane_update is now an atomic find_one_and_update on swarm_lane_state, not a
-  memory read-merge-write: concurrent updates to different fields of the same
-  lane no longer clobber each other. It is a plain write and checks no lease or
-  attempt; ``claim`` is the tool that takes a lane.
+- lane_update is a fenced atomic find_one_and_update on swarm_lane_state: it
+  records the branch and/or an event only while the caller's worker and attempt
+  hold an unexpired claim (the same test as heartbeat, complete and fail), and
+  cannot change status or worker_id. ``claim`` takes a lane.
 """
 
 import datetime
@@ -136,6 +136,8 @@ def register_lane_tools(module) -> None:
         lane_id: Annotated[str, Field(description="Short lane identifier unique within the coordinator run, e.g. 'A2'.")],
         spec: Annotated[str, Field(description="The work instruction for whichever worker claims this lane.")],
         depends_on: Annotated[Optional[List[str]], Field(default=None, description="lane_id values that must be done before this lane is ready.")] = None,
+        max_retries: Annotated[int, Field(default=lane_state.DEFAULT_MAX_RETRIES, ge=0, description="How many times a failed attempt is handed to another worker before the lane is failed.")] = lane_state.DEFAULT_MAX_RETRIES,
+        max_attempts: Annotated[int, Field(default=lane_state.DEFAULT_MAX_ATTEMPTS, ge=1, description="How many claims the lane gets before an expired lease fails it as 'failed_max_retry', so a lane that keeps crashing workers stops.")] = lane_state.DEFAULT_MAX_ATTEMPTS,
         token: Annotated[AccessToken, Depends(get_access_token)] = None,
     ) -> Dict[str, Any]:
         """Create a lane: its plan (spec, depends_on) in memory, its live state in swarm_lane_state.
@@ -180,7 +182,8 @@ def register_lane_tools(module) -> None:
 
         result = await lane_state.create_lane(
             collection, owner=owner, project=project, run=coordinator_id, lane=lane_id,
-            memory_id=memory_id, spec=spec, depends_on=depends_on,
+            memory_id=memory_id, spec=spec, depends_on=depends_on, max_retries=max_retries,
+            max_attempts=max_attempts,
         )
         if result["error"]:
             return {"error": result["error"], "memory_id": memory_id}
@@ -192,53 +195,79 @@ def register_lane_tools(module) -> None:
         lane_id: Annotated[str, Field(description="Lane identifier.")],
         token: Annotated[AccessToken, Depends(get_access_token)] = None,
     ) -> Dict[str, Any]:
-        """Fetch one of the caller's lanes' live state (status, worker, branch, events)."""
-        owner = _owner(token)
-        if not owner:
-            return {"error": "No verified identity on this call."}
-        doc = await lane_state.get_lane(module.lane_state_collection(), owner=owner, run=coordinator_id, lane=lane_id)
-        if doc is None:
-            return {"error": f"lane not found: {coordinator_id}/{lane_id}"}
-        return {"lane_state": _lane_view(doc)}
+        """Fetch one of the caller's lanes' live state (status, worker, branch, retries, events).
 
-    @module.tool()
-    async def lane_list(
-        coordinator_id: Annotated[str, Field(description="Coordinator record id to list lanes for.")],
-        status: Annotated[Optional[str], Field(default=None, description="Filter to this status, e.g. 'ready', 'blocked', 'claimed', 'done', 'failed'.")] = None,
-        token: Annotated[AccessToken, Depends(get_access_token)] = None,
-    ) -> Dict[str, Any]:
-        """List the caller's lanes' live state for one coordinator run, newest first."""
-        owner = _owner(token)
-        if not owner:
-            return {"error": "No verified identity on this call."}
-        docs = await lane_state.list_lanes(module.lane_state_collection(), owner=owner, run=coordinator_id, status=status)
-        return {"results": [_lane_view(doc) for doc in docs], "count": len(docs)}
-
-    @module.tool()
-    async def lane_update(
-        coordinator_id: Annotated[str, Field(description="Coordinator record id the lane belongs to.")],
-        lane_id: Annotated[str, Field(description="Lane identifier.")],
-        status: Annotated[Optional[str], Field(default=None, description="New status, e.g. 'ready', 'blocked', 'claimed', 'done', 'failed'.")] = None,
-        worker_id: Annotated[Optional[str], Field(default=None, description="Stable id of the worker now assigned to this lane.")] = None,
-        branch: Annotated[Optional[str], Field(default=None, description="Git branch the worker is using for this lane.")] = None,
-        event: Annotated[Optional[Dict[str, Any]], Field(default=None, description="An event to append to the lane's events[] log, e.g. {'type': 'claimed', 'by': 'worker-1'}. 'at' is stamped automatically if absent.")] = None,
-        token: Annotated[AccessToken, Depends(get_access_token)] = None,
-    ) -> Dict[str, Any]:
-        """Atomically update one of the caller's lanes: status/worker/branch and/or append an event.
-
-        A plain write, not a claim: it checks no lease and no attempt number, so it can overwrite a
-        claimed lane's status or worker. Use ``claim`` to take a lane; this is for the owner's own
-        bookkeeping until heartbeat, complete and fail exist.
+        A lane waiting on dependencies also reports ``blocked_by_failed``: the failed lanes upstream
+        that it is stuck behind, found by walking ``pending_deps``.
         """
         owner = _owner(token)
         if not owner:
             return {"error": "No verified identity on this call."}
-        doc = await lane_state.update_lane(
-            module.lane_state_collection(), owner=owner, run=coordinator_id, lane=lane_id,
-            status=status, worker_id=worker_id, branch=branch, event=event,
-        )
+        collection = module.lane_state_collection()
+        await lane_state.expire_lanes(collection, owner=owner, run=coordinator_id)
+        doc = await lane_state.get_lane(collection, owner=owner, run=coordinator_id, lane=lane_id)
         if doc is None:
             return {"error": f"lane not found: {coordinator_id}/{lane_id}"}
+        view = _lane_view(doc)
+        if doc.get("status") == lane_state.BLOCKED_DEPENDS:
+            run_docs = await lane_state.list_lanes(collection, owner=owner, run=coordinator_id)
+            view["blocked_by_failed"] = lane_state.blocked_by_failed(run_docs).get(lane_id, [])
+        return {"lane_state": view}
+
+    @module.tool()
+    async def lane_list(
+        coordinator_id: Annotated[str, Field(description="Coordinator record id to list lanes for.")],
+        status: Annotated[Optional[str], Field(default=None, description="Filter to this status, e.g. 'ready', 'blocked_depends', 'claimed', 'done', 'failed', 'failed_max_retry'.")] = None,
+        token: Annotated[AccessToken, Depends(get_access_token)] = None,
+    ) -> Dict[str, Any]:
+        """List the caller's lanes' live state for one coordinator run, newest first.
+
+        Each lane waiting on dependencies carries ``blocked_by_failed``: the terminally failed lanes
+        it is stuck behind (empty while it is only waiting on lanes still in progress).
+        """
+        owner = _owner(token)
+        if not owner:
+            return {"error": "No verified identity on this call."}
+        collection = module.lane_state_collection()
+        await lane_state.expire_lanes(collection, owner=owner, run=coordinator_id)
+        docs = await lane_state.list_lanes(collection, owner=owner, run=coordinator_id)
+        stuck = lane_state.blocked_by_failed(docs)
+        results = []
+        for doc in docs:
+            if status and doc.get("status") != status:
+                continue
+            view = _lane_view(doc)
+            if doc.get("status") == lane_state.BLOCKED_DEPENDS:
+                view["blocked_by_failed"] = stuck.get(doc["lane"], [])
+            results.append(view)
+        return {"results": results, "count": len(results)}
+
+    @module.tool()
+    async def lane_update(
+        coordinator_id: Annotated[str, Field(description="Coordinator record id the lane belongs to.")],
+        lane_id: Annotated[str, Field(description="Lane identifier returned by claim.")],
+        worker_id: Annotated[str, Field(description="Worker id that holds the claim.")],
+        attempt: Annotated[int, Field(ge=1, description="Attempt number returned by claim; fences off stale workers.")],
+        branch: Annotated[Optional[str], Field(default=None, description="Git branch the worker is using for this lane.")] = None,
+        event: Annotated[Optional[Dict[str, Any]], Field(default=None, description="An event to append to the lane's events[] log, e.g. {'type': 'progress', 'note': 'tests green'}. 'at', 'worker_id' and 'attempt' are stamped automatically.")] = None,
+        token: Annotated[AccessToken, Depends(get_access_token)] = None,
+    ) -> Dict[str, Any]:
+        """Record the branch and/or a progress event on a lane, only while this worker holds its active claim.
+
+        Fenced like heartbeat, complete and fail: an expired lease, a different worker or a newer
+        attempt is rejected. It cannot change ``status`` or ``worker_id``, and does not renew the lease.
+        """
+        owner = _owner(token)
+        if not owner:
+            return {"error": "No verified identity on this call."}
+        if branch is None and event is None:
+            return {"error": "nothing to update: give a branch and/or an event"}
+        doc = await lane_state.update_lane(
+            module.lane_state_collection(), owner=owner, run=coordinator_id, lane=lane_id,
+            worker_id=worker_id, attempt=attempt, branch=branch, event=event,
+        )
+        if doc is None:
+            return {"error": "claim is no longer active; lease expired or worker/attempt no longer matches"}
         return {"lane_state": _lane_view(doc)}
 
     @module.tool()
@@ -272,3 +301,94 @@ def register_lane_tools(module) -> None:
             plan = plan_doc.get("payload") or {}
             response["plan"] = {"spec": plan.get("spec"), "depends_on": plan.get("depends_on", [])}
         return response
+
+    @module.tool()
+    async def heartbeat(
+        coordinator_id: Annotated[str, Field(description="Coordinator record id (the run) containing the claimed lane.")],
+        lane_id: Annotated[str, Field(description="Lane identifier returned by claim.")],
+        worker_id: Annotated[str, Field(description="Worker id that holds the claim.")],
+        attempt: Annotated[int, Field(ge=1, description="Attempt number returned by claim; fences off stale workers.")],
+        token: Annotated[AccessToken, Depends(get_access_token)] = None,
+    ) -> Dict[str, Any]:
+        """Renew a live claim's lease. An expired or superseded claim cannot be renewed."""
+        owner = _owner(token)
+        if not owner:
+            return {"error": "No verified identity on this call."}
+        doc = await lane_state.heartbeat_lane(
+            module.lane_state_collection(), owner=owner, run=coordinator_id, lane=lane_id,
+            worker_id=worker_id, attempt=attempt,
+        )
+        if doc is None:
+            return {"error": "claim is no longer active; lease expired or worker/attempt no longer matches"}
+        return {"lane_state": _lane_view(doc)}
+
+    @module.tool()
+    async def complete(
+        coordinator_id: Annotated[str, Field(description="Coordinator record id (the run) containing the claimed lane.")],
+        lane_id: Annotated[str, Field(description="Lane identifier returned by claim.")],
+        worker_id: Annotated[str, Field(description="Worker id that holds the claim.")],
+        attempt: Annotated[int, Field(ge=1, description="Attempt number returned by claim; fences off stale workers.")],
+        token: Annotated[AccessToken, Depends(get_access_token)] = None,
+    ) -> Dict[str, Any]:
+        """Mark a lane done only if this worker still holds the active claim."""
+        owner = _owner(token)
+        if not owner:
+            return {"error": "No verified identity on this call."}
+        collection = module.lane_state_collection()
+        doc = await lane_state.complete_lane(
+            collection, owner=owner, run=coordinator_id, lane=lane_id,
+            worker_id=worker_id, attempt=attempt,
+        )
+        if doc is None:
+            return {"error": "claim is no longer active; lease expired or worker/attempt no longer matches"}
+        updated = await lane_state.release_dependents(collection, owner=owner, run=coordinator_id, lane=lane_id)
+        return {"lane_state": _lane_view(doc), "dependents_updated": updated}
+
+    @module.tool()
+    async def fail(
+        coordinator_id: Annotated[str, Field(description="Coordinator record id (the run) containing the claimed lane.")],
+        lane_id: Annotated[str, Field(description="Lane identifier returned by claim.")],
+        worker_id: Annotated[str, Field(description="Worker id that holds the claim.")],
+        attempt: Annotated[int, Field(ge=1, description="Attempt number returned by claim; fences off stale workers.")],
+        reason: Annotated[str, Field(description="Why the worker could not complete this lane.")],
+        token: Annotated[AccessToken, Depends(get_access_token)] = None,
+    ) -> Dict[str, Any]:
+        """Report a failed attempt. The lane is retried by another worker while it has retries left.
+
+        Only while this worker holds the active claim. With retries left (``retries`` < ``max_retries``,
+        one by default) the lane goes back to ``ready`` with the worker cleared, so the next available
+        worker claims it; otherwise it becomes ``failed``. Dependents are not touched: a failed lane
+        stays in their ``pending_deps``, so they remain blocked until it completes.
+        """
+        owner = _owner(token)
+        if not owner:
+            return {"error": "No verified identity on this call."}
+        doc = await lane_state.fail_lane(
+            module.lane_state_collection(), owner=owner, run=coordinator_id, lane=lane_id,
+            worker_id=worker_id, attempt=attempt, reason=reason,
+        )
+        if doc is None:
+            return {"error": "claim is no longer active; lease expired or worker/attempt no longer matches"}
+        return {"lane_state": _lane_view(doc), "retrying": doc["status"] == "ready"}
+
+    @module.tool()
+    async def retry(
+        coordinator_id: Annotated[str, Field(description="Coordinator record id (the run) containing the failed lane.")],
+        lane_id: Annotated[str, Field(description="Identifier of a lane whose status is 'failed' or 'failed_max_retry'.")],
+        token: Annotated[AccessToken, Depends(get_access_token)] = None,
+    ) -> Dict[str, Any]:
+        """Give a failed lane a fresh retry budget and make it ready again.
+
+        Its dependents need nothing: they are still blocked with this lane pending, and release
+        when it completes. Works on a lane whose status is ``failed`` or ``failed_max_retry``, and gives it a
+        whole new retry and attempt budget.
+        """
+        owner = _owner(token)
+        if not owner:
+            return {"error": "No verified identity on this call."}
+        doc = await lane_state.retry_lane(
+            module.lane_state_collection(), owner=owner, run=coordinator_id, lane=lane_id,
+        )
+        if doc is None:
+            return {"error": f"lane is not failed or does not exist: {coordinator_id}/{lane_id}"}
+        return {"lane_state": _lane_view(doc)}

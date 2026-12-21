@@ -30,7 +30,6 @@ class SwarmModule(ToolModule):
 
     def register_tools(self):
         register_lane_tools(self)
-        # heartbeat, complete and fail (which check the claim's attempt number) come next.
 
     async def startup(self) -> None:
         self.db = MongoDBClient(self.server.settings)

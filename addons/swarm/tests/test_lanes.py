@@ -1,5 +1,6 @@
 import unittest
-from unittest.mock import AsyncMock, MagicMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 from dynamic_mcp_swarm.module import SwarmModule
 from fastmcp import FastMCP
@@ -16,19 +17,21 @@ class _FakeCollection:
     def __init__(self):
         self.find_one = AsyncMock(return_value=None)
         self.insert_one = AsyncMock()
-        self.find_one_and_update = AsyncMock()
+        self.find_one_and_update = AsyncMock(return_value=None)
+        self.update_many = AsyncMock(return_value=SimpleNamespace(modified_count=0))
         self._find_results = []
 
     def find(self, filter_):
         self.last_find_filter = filter_
-        cursor = MagicMock()
-        cursor.sort.return_value = _AsyncIter(self._find_results)
-        return cursor
+        return _AsyncIter(self._find_results)
 
 
 class _AsyncIter:
     def __init__(self, items):
         self._items = list(items)
+
+    def sort(self, *args, **kwargs):
+        return self
 
     def __aiter__(self):
         return self
@@ -116,7 +119,8 @@ class LaneCreateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(kwargs["payload"]["project"], "demo")
         self.assertNotIn("status", kwargs["payload"])  # status now lives only in swarm_lane_state
         self.collection.insert_one.assert_awaited_once()
-        self.assertEqual(self.collection.insert_one.call_args.args[0]["status"], "blocked")
+        self.assertEqual(self.collection.insert_one.call_args.args[0]["status"], "blocked_depends")
+        self.assertEqual(self.collection.insert_one.call_args.args[0]["pending_deps"], ["A2"])
 
     async def test_a_retry_is_idempotent_and_never_calls_memory_intake(self):
         from dynamic_mcp_swarm import lane_state
@@ -177,35 +181,46 @@ class LaneReadAndUpdateTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn("error", result)
 
-    async def test_lane_list_filters_by_owner_run_and_status(self):
-        self.collection._find_results = [{"lane": "A2"}]
+    async def test_lane_list_filters_by_status_for_the_callers_run_only(self):
+        self.collection._find_results = [
+            {"lane": "A2", "status": "ready"}, {"lane": "B1", "status": "done"},
+        ]
 
-        await self.module.dispatch["lane_list"](coordinator_id="coord1", status="ready", token=ALICE)
+        listed = await self.module.dispatch["lane_list"](coordinator_id="coord1", status="ready", token=ALICE)
 
-        self.assertEqual(
-            self.collection.last_find_filter, {"owner": "alice", "run": "coord1", "status": "ready"},
-        )
+        # The whole run is read so blocked lanes can be traced to failures; the status filter is applied after.
+        self.assertEqual(self.collection.last_find_filter, {"owner": "alice", "run": "coord1"})
+        self.assertEqual([row["lane"] for row in listed["results"]], ["A2"])
+        self.assertEqual(listed["count"], 1)
 
-    async def test_lane_update_is_scoped_to_the_callers_owner(self):
+    async def test_lane_update_is_fenced_to_the_callers_owner_worker_and_attempt(self):
         self.collection.find_one_and_update.return_value = {"status": "claimed"}
 
         await self.module.dispatch["lane_update"](
-            coordinator_id="coord1", lane_id="A2", status="claimed",
-            event={"type": "claimed"}, token=ALICE,
+            coordinator_id="coord1", lane_id="A2", worker_id="w1", attempt=2,
+            event={"type": "progress"}, token=ALICE,
         )
 
         filter_, update = self.collection.find_one_and_update.call_args.args
-        self.assertEqual(filter_, {"owner": "alice", "run": "coord1", "lane": "A2"})
-        self.assertEqual(update["$set"]["status"], "claimed")
-        self.assertEqual(update["$push"]["events"]["type"], "claimed")
+        self.assertEqual(
+            (filter_["owner"], filter_["worker_id"], filter_["attempt"], filter_["status"]),
+            ("alice", "w1", 2, "claimed"),
+        )
+        self.assertEqual(update["$push"]["events"]["type"], "progress")
 
-    async def test_lane_update_on_a_missing_lane_is_an_error(self):
+    async def test_lane_update_rejects_a_stale_claim_and_an_empty_update(self):
         self.collection.find_one_and_update.return_value = None
 
-        result = await self.module.dispatch["lane_update"](coordinator_id="coord1", lane_id="A2", status="done", token=ALICE)
+        stale = await self.module.dispatch["lane_update"](
+            coordinator_id="coord1", lane_id="A2", worker_id="w1", attempt=1, branch="b", token=ALICE,
+        )
+        empty = await self.module.dispatch["lane_update"](
+            coordinator_id="coord1", lane_id="A2", worker_id="w1", attempt=1, token=ALICE,
+        )
 
-        self.assertIn("error", result)
-
+        self.assertIn("claim is no longer active", stale["error"])
+        self.assertIn("nothing to update", empty["error"])
+        self.assertEqual(self.collection.find_one_and_update.await_count, 1)
 
 class ClaimToolTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -248,6 +263,100 @@ class ClaimToolTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn("error", result)
         self.collection.find_one_and_update.assert_not_awaited()
+
+
+class ClaimLifecycleToolTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.module = _build_module()
+        self.collection = self.module._collection
+
+    async def test_heartbeat_passes_worker_and_attempt_to_the_atomic_update(self):
+        self.collection.find_one_and_update.return_value = {
+            "_id": "x", "lane": "A2", "status": "claimed", "attempt": 2,
+        }
+
+        result = await self.module.dispatch["heartbeat"](
+            coordinator_id="coord1", lane_id="A2", worker_id="w1", attempt=2, token=ALICE,
+        )
+
+        self.assertEqual(result["lane_state"]["status"], "claimed")
+        self.assertNotIn("_id", result["lane_state"])
+        filter_, _ = self.collection.find_one_and_update.call_args.args
+        self.assertEqual(
+            (filter_["owner"], filter_["worker_id"], filter_["attempt"]),
+            ("alice", "w1", 2),
+        )
+
+    async def test_complete_rejects_a_stale_claim(self):
+        self.collection.find_one_and_update.return_value = None
+
+        result = await self.module.dispatch["complete"](
+            coordinator_id="coord1", lane_id="A2", worker_id="w1", attempt=1, token=ALICE,
+        )
+
+        self.assertIn("claim is no longer active", result["error"])
+        self.collection.update_many.assert_not_awaited()
+
+    async def test_complete_releases_dependents_and_a_stale_fail_changes_nothing(self):
+        self.collection.find_one_and_update.return_value = {"status": "done"}
+        self.collection.update_many.return_value = SimpleNamespace(modified_count=3)
+
+        result = await self.module.dispatch["complete"](
+            coordinator_id="coord1", lane_id="A2", worker_id="w1", attempt=1, token=ALICE,
+        )
+
+        self.assertEqual(result["dependents_updated"], 3)
+        self.collection.update_many.reset_mock()
+        self.collection.find_one_and_update.return_value = None
+        stale = await self.module.dispatch["fail"](
+            coordinator_id="coord1", lane_id="A2", worker_id="w1", attempt=1, reason="x", token=ALICE,
+        )
+        self.assertIn("claim is no longer active", stale["error"])
+        self.collection.update_many.assert_not_awaited()
+
+    async def test_fail_reports_whether_the_lane_is_being_retried_and_touches_no_dependents(self):
+        self.collection.find_one_and_update.return_value = {"status": "ready", "retries": 1}
+
+        retrying = await self.module.dispatch["fail"](
+            coordinator_id="coord1", lane_id="A2", worker_id="w1", attempt=2, reason="tests failed", token=ALICE,
+        )
+        self.collection.find_one_and_update.return_value = {"status": "failed", "retries": 1}
+        final = await self.module.dispatch["fail"](
+            coordinator_id="coord1", lane_id="A2", worker_id="w2", attempt=3, reason="tests failed", token=ALICE,
+        )
+
+        self.assertTrue(retrying["retrying"])
+        self.assertFalse(final["retrying"])
+        self.collection.update_many.assert_not_awaited()
+
+    async def test_retry_only_reopens_a_failed_lane(self):
+        self.collection.find_one_and_update.return_value = {"status": "ready", "retries": 0}
+
+        reopened = await self.module.dispatch["retry"](coordinator_id="coord1", lane_id="A2", token=ALICE)
+        filter_, _ = self.collection.find_one_and_update.call_args.args
+        self.collection.find_one_and_update.return_value = None
+        refused = await self.module.dispatch["retry"](coordinator_id="coord1", lane_id="A2", token=ALICE)
+
+        self.assertEqual(reopened["lane_state"]["status"], "ready")
+        self.assertEqual((filter_["owner"], filter_["status"]), ("alice", {"$in": ["failed", "failed_max_retry"]}))
+        self.assertIn("not failed", refused["error"])
+
+    async def test_lane_list_reports_the_failed_lane_each_blocked_lane_is_stuck_behind(self):
+        self.collection._find_results = [
+            {"lane": "C", "status": "blocked_depends", "pending_deps": ["B"]},
+            {"lane": "B", "status": "blocked_depends", "pending_deps": ["A"]},
+            {"lane": "A", "status": "failed", "pending_deps": []},
+            {"lane": "W", "status": "blocked_depends", "pending_deps": ["R"]},
+            {"lane": "R", "status": "claimed", "pending_deps": []},
+        ]
+
+        listed = await self.module.dispatch["lane_list"](coordinator_id="coord1", token=ALICE)
+        by_lane = {row["lane"]: row for row in listed["results"]}
+
+        self.assertEqual(by_lane["C"]["blocked_by_failed"], ["A"])
+        self.assertEqual(by_lane["B"]["blocked_by_failed"], ["A"])
+        self.assertEqual(by_lane["W"]["blocked_by_failed"], [])
+        self.assertNotIn("blocked_by_failed", by_lane["A"])
 
 
 if __name__ == "__main__":
