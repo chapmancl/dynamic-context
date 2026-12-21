@@ -488,8 +488,9 @@ refuses to start if the addon does not meet the contract. To write one, see
 
 The core image contains no addon. Each first-party addon has its own image,
 built on the core image of the same release. The files addon, which stores
-files in S3, is `ghcr.io/chapmancl/dynamic-context-files`; see
-[addons/files/README.md](addons/files/README.md). Images are tagged with the
+files in S3, lives in this repository under
+[addons/files/](addons/files/README.md) and is published as the image
+`ghcr.io/chapmancl/dynamic-context-files`. Images are tagged with the
 addon version and `latest`. Use `latest`, or pin a version tag.
 
 There are two ways to run an addon:
