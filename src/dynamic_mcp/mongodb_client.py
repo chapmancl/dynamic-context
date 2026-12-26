@@ -75,6 +75,23 @@ class _QueryCaptureListener(monitoring.CommandListener):
 _CAPTURE_LISTENER = _QueryCaptureListener()
 
 
+def _target_uri(target: str, userinfo: str, extra_query: Optional[str]) -> str:
+    """Build the connection string for a target.
+
+    A host alone (cluster0.example.net) becomes a mongodb+srv:// URI, as Atlas needs.
+    A mongodb:// URL (mongodb://dellkvm:27017/?replicaSet=rs0) keeps its own host list and
+    query string; the credentials and any extra query parameters are added to it.
+    """
+    if not target.startswith("mongodb://"):
+        query = f"?{extra_query}" if extra_query else ""
+        return f"mongodb+srv://{userinfo}{target}/{query}"
+
+    rest = target[len("mongodb://"):]
+    hosts, _, query = rest.partition("?")
+    params = "&".join(part for part in (query, extra_query) if part)
+    return f"mongodb://{userinfo}{hosts.rstrip('/')}/" + (f"?{params}" if params else "")
+
+
 def set_query_capture_enabled(flag: bool) -> None:
     """Toggle the CommandListener on/off without reconnecting the Motor client.
 
@@ -156,13 +173,14 @@ class MongoDBClient:
         auth = getattr(self.settings, "MONGO_AUTH", "password")
         if auth == "aws":
             # The driver signs in with the AWS credential chain: environment, profile (including SSO) or pod role.
-            return f"mongodb+srv://{m_url}/?authSource=%24external&authMechanism=MONGODB-AWS"
+            return _target_uri(m_url, "", "authSource=%24external&authMechanism=MONGODB-AWS")
         if auth != "password":
             raise ValueError(f"Unsupported MONGO_AUTH '{auth}'. Supported: aws, password")
         credentials = self.settings.get_mongo_credentials()
         if not credentials.get("username") or not credentials.get("password"):
             raise ValueError("MONGO_AUTH=password needs a MongoDB username and password")
-        return f"mongodb+srv://{quote_plus(credentials['username'])}:{quote_plus(credentials['password'])}@{m_url}/"
+        userinfo = f"{quote_plus(credentials['username'])}:{quote_plus(credentials['password'])}@"
+        return _target_uri(m_url, userinfo, None)
 
     def get_current_ip(self) -> str:
         """
