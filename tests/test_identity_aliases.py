@@ -211,6 +211,34 @@ class MemoryDispatchGuardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(seen, {})
 
 
+class RequestTokenFallbackTests(unittest.TestCase):
+    """FastMCP may pass the token argument as None; the request's own verified token must be used."""
+
+    def test_an_absent_token_argument_uses_the_request_token_with_its_aliases(self):
+        request_token = SimpleNamespace(
+            claims={"agent_name": "external-claude", "username": "external-claude", "aliases": ["chris"]},
+            scopes=["read", "write"],
+        )
+        with patch("dynamic_mcp.memory.get_access_token", return_value=request_token):
+            username, names = _verified_identity(None, "external-claude", "chris", tool="list_sessions")
+        self.assertEqual(username, "chris")
+        self.assertEqual(names, ["external-claude", "chris"])
+
+    def test_an_absent_token_argument_with_the_webui_scope_may_impersonate(self):
+        request_token = SimpleNamespace(
+            claims={"agent_name": "webui_chatuser", "username": "webui_chatuser", "aliases": []},
+            scopes=["read", "verified_impersonate"],
+        )
+        with patch("dynamic_mcp.memory.get_access_token", return_value=request_token):
+            username, _ = _verified_identity(None, "webui_chatuser", "chris.chapman@mongodb.com", tool="recall")
+        self.assertEqual(username, "chris.chapman@mongodb.com")
+
+    def test_an_absent_token_with_no_request_token_is_refused_a_named_user(self):
+        with patch("dynamic_mcp.memory.get_access_token", return_value=None):
+            with self.assertRaises(PermissionError):
+                _verified_identity(None, None, "chris", tool="recall")
+
+
 class LlmHistoryRouteTests(unittest.TestCase):
     """POST /llm_history/save takes the username from the verified record, not from the body."""
 

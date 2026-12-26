@@ -52,6 +52,10 @@ def _verified_identity(token, agent_id: Optional[str], requested: Optional[str],
     Decided from the token's claims, which the verifier builds from the agent's database record.
     The rule itself lives in identity.username_for. An impersonating caller is audited.
     """
+    # FastMCP does not always inject the token argument, so fall back to the request's own
+    # verified token, the same way _agent_id_from_token does.
+    if token is None:
+        token = get_access_token()
     claims = getattr(token, "claims", {}) or {}
     canonical = claims.get("username") or agent_id or ""
     aliases = [str(name) for name in (claims.get("aliases") or []) if name]
