@@ -381,7 +381,9 @@ def register_agent_tools(
         # after this request returns; it uses only captured values (jwt/base_url via
         # mcp_call_fn, token) and touches no request-scoped context. ---
         if not wait:
-            _username = username or (session_id.split(":")[0] if session_id and ":" in session_id else None)
+            # Only the caller-named username, checked by the memory gate. A name parsed out of
+            # session_id is client-controlled, so it is not used; omitted means the caller's identity.
+            _username = username
             _started_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
             _status_content = f"Sub-agent run '{agent_name}' (session {session_id}) status tracker."
             _base_payload = {

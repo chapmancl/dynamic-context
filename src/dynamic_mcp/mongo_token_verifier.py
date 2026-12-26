@@ -4,6 +4,8 @@ from fastmcp.server.dependencies import AccessToken
 import logging
 import jwt
 
+from .identity import Identity
+
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
@@ -49,11 +51,18 @@ class MongoTokenVerifier(TokenVerifier):
             (allowed, agent_rec) = self.identity_store.check_authorization(token)
             if allowed:
                 scope = agent_rec.get("scope", ["read"])
+                # The identity comes from the stored record only: the canonical name and the
+                # aliases an administrator configured. Nothing in the token itself is trusted.
+                identity = Identity.from_agent_record(agent_rec)
                 return AccessToken(
                     token=token,
                     client_id=agent_rec["agent_key"],
                     scopes=scope,
-                    claims={"agent_name": agent_rec["agent_name"]},
+                    claims={
+                        "agent_name": identity.username,
+                        "username": identity.username,
+                        "aliases": list(identity.aliases),
+                    },
                 )
         except Exception as e:
             logger.error(f"Token validation error: {e}")

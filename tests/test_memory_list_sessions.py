@@ -33,7 +33,10 @@ class MemoryServiceInjectionTests(unittest.TestCase):
         llm_client = object()
         memory_db_client = object()
         service = object()
-        dispatch = {"intake": object()}
+        async def intake(**kwargs):
+            return kwargs
+
+        dispatch = {"intake": intake}
 
         with (
             patch("dynamic_mcp.memory.MongoDBClient", return_value=memory_db_client) as create_client,
@@ -51,17 +54,19 @@ class MemoryServiceInjectionTests(unittest.TestCase):
             agent_instructions="instructions",
         )
         build_fns.assert_called_once_with(service)
-        self.assertIs(result, dispatch)
+        self.assertEqual(set(result), {"intake"})
 
     def test_build_memory_dispatch_uses_supplied_service(self):
         service = object()
-        dispatch = {"intake": object()}
 
-        with patch("dynamic_mcp.memory.build_memory_tool_fns", return_value=dispatch) as build_fns:
+        async def intake(**kwargs):
+            return kwargs
+
+        with patch("dynamic_mcp.memory.build_memory_tool_fns", return_value={"intake": intake}) as build_fns:
             result = build_memory_dispatch(None, None, None, service=service)
 
         build_fns.assert_called_once_with(service)
-        self.assertIs(result, dispatch)
+        self.assertEqual(set(result), {"intake"})
 
     def test_register_memory_tools_uses_supplied_service(self):
         service = object()

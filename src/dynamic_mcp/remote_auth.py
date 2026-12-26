@@ -66,10 +66,12 @@ class RemoteIdentityStore:
                 return None
             body = reply.json()
             scope = body.get("scope")
+            aliases = body.get("aliases") or []
             return {
                 "agent_key": body["agent_key"],
                 "agent_name": body["agent_name"],
                 "scope": list(scope) if isinstance(scope, (list, tuple)) else ["read"],
+                "aliases": [str(name) for name in aliases] if isinstance(aliases, (list, tuple)) else [],
             }
         except Exception as error:
             logger.warning("Token check at %s failed (%s); treating the token as invalid", self.url, type(error).__name__)

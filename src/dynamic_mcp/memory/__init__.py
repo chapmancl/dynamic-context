@@ -18,6 +18,7 @@ Atlas vector indexes required (see memory_indexes.json in this package):
   memory_strategies_vector_idx on memory_strategies.embedding
 """
 
+import inspect
 import logging
 from typing import Any, Dict, Annotated, List, Optional
 
@@ -28,6 +29,65 @@ from fastmcp.server.dependencies import get_access_token, AccessToken
 from .memservice import MemoryService
 from .tools import build_memory_tool_fns
 from ..mongodb_client import MongoDBClient
+from ..identity import IMPERSONATE_SCOPE, username_for
+
+
+def _agent_of(token) -> Optional[str]:
+    """The agent_name the verifier put in the token's claims, or None."""
+    if isinstance(token, dict):
+        return token.get("agent_name") or None
+    claims = getattr(token, "claims", {}) or {}
+    return claims.get("agent_name") or None
+
+
+def _scopes_of(token) -> List[str]:
+    if isinstance(token, dict):
+        return list(token.get("scope") or [])
+    return list(getattr(token, "scopes", None) or [])
+
+
+def _verified_identity(token, agent_id: Optional[str], requested: Optional[str], tool: str = "") -> tuple[Optional[str], List[str]]:
+    """The username a memory call acts as, and every name it may read under.
+
+    Decided from the token's claims, which the verifier builds from the agent's database record.
+    The rule itself lives in identity.username_for. An impersonating caller is audited.
+    """
+    claims = getattr(token, "claims", {}) or {}
+    canonical = claims.get("username") or agent_id or ""
+    aliases = [str(name) for name in (claims.get("aliases") or []) if name]
+    impersonate = IMPERSONATE_SCOPE in _scopes_of(token)
+    name = username_for(requested, canonical=canonical, aliases=aliases, impersonate=impersonate)
+    if impersonate:
+        logger.info("verified_impersonate: agent=%s acting_as=%s tool=%s", agent_id, name, tool)
+        return name, [name]
+    return name, [n for n in [canonical, *aliases] if n]
+
+
+def _guarded(fn):
+    """Wrap a raw memory function so it runs only with a verified token.
+
+    The raw functions take username and agent_id as plain arguments. This wrapper takes them
+    from the token instead, so a caller cannot choose them.
+    """
+    params = inspect.signature(fn).parameters
+
+    async def call(token=None, **kwargs):
+        if token is None:
+            raise PermissionError("memory calls need the caller's verified token")
+        agent_id = _agent_of(token)
+        if "username" in params or "usernames" in params:
+            name, names = _verified_identity(token, agent_id, kwargs.get("username"), tool=fn.__name__)
+            if "username" in params:
+                kwargs["username"] = name
+            if "usernames" in params:
+                kwargs["usernames"] = names
+        if "agent_id" in params:
+            kwargs["agent_id"] = agent_id
+        return await fn(**kwargs)
+
+    call.__name__ = fn.__name__
+    return call
+
 
 logger = logging.getLogger(__name__)
 
@@ -93,8 +153,7 @@ def register_memory_tools(
     ):
         """Store a memory with optional explicit related_docs links. Username is accepted for direct VS Code calls and is overridden by webui before forwarding. The token identity remains the fallback."""
         agent_id = _agent_id_from_token(token)
-        claims = getattr(token, "claims", {}) or {}
-        stored_username = username or claims.get("username") or agent_id
+        stored_username, _ = _verified_identity(token, agent_id, username, tool="intake")
         return await raw_fns["intake"](
             content=content, memory_type=memory_type, importance=importance,
             decay_rate=decay_rate, session_id=session_id, tags=tags, entities=entities,
@@ -123,10 +182,7 @@ def register_memory_tools(
     ):
         """Recall memories via semantic vector search or direct entity filter, with multi-hop BFS graph expansion and composite scoring. Routing: query+entities=vector+post-filter; entities-only=direct find (no embedding); query-only=pure vector; neither=error."""
         agent_id = _agent_id_from_token(token)
-        claims = getattr(token, "claims", {}) or {}
-        canonical_username = username or claims.get("username") or agent_id
-        aliases = claims.get("aliases") or []
-        verified_usernames = [name for name in [canonical_username, *aliases] if name]
+        canonical_username, verified_usernames = _verified_identity(token, agent_id, username, tool="recall")
         logger.debug(
             "memory recall identity agent_id=%r username=%r verified_usernames=%r "
             "scope=%r session_id=%r memory_types=%r",
@@ -157,8 +213,7 @@ def register_memory_tools(
     ):
         """Multi-operation memory maintenance: summarise a session via LLM (stores agent_id from token + caller-supplied username on the summary), create explicit bidirectional related_docs links, or overwrite entities[] on existing memories."""
         agent_id = _agent_id_from_token(token)
-        claims = getattr(token, "claims", {}) or {}
-        stored_username = username or claims.get("username") or agent_id
+        stored_username, _ = _verified_identity(token, agent_id, username, tool="reflect")
         return await raw_fns["reflect"](
             session_id=session_id,
             operation=operation, memory_ids=memory_ids, target_ids=target_ids,
@@ -179,10 +234,7 @@ def register_memory_tools(
     ):
         """Query memories by filter, scope, and sort. ids=[...] searches BOTH collections by _id while still applying scope and ownership rules. Use it for exact retrieval when you have an ObjectId from a prior result. Do NOT use filter={'_id': '...'} — string _id is NOT cast to ObjectId."""
         agent_id = _agent_id_from_token(token)
-        claims = getattr(token, "claims", {}) or {}
-        canonical_username = username or claims.get("username") or agent_id
-        aliases = claims.get("aliases") or []
-        verified_usernames = [name for name in [canonical_username, *aliases] if name]
+        _, verified_usernames = _verified_identity(token, agent_id, username, tool="query")
         logger.debug(
             "memory query identity agent_id=%r username=%r verified_usernames=%r ids=%r",
             agent_id,
@@ -206,9 +258,7 @@ def register_memory_tools(
     ):
         """List sessions by finding session:summary memories, with fallback to distinct session_id grouping."""
         agent_id = _agent_id_from_token(token)
-        claims = getattr(token, "claims", {}) or {}
-        canonical_username = username or claims.get("username") or agent_id
-        verified_usernames = [name for name in [canonical_username, *(claims.get("aliases") or [])] if name]
+        _, verified_usernames = _verified_identity(token, agent_id, username, tool="list_sessions")
         return await raw_fns["list_sessions"](
             filter=filter, limit=limit, agent_id=agent_id, usernames=verified_usernames,
         )
@@ -250,9 +300,11 @@ def register_memory_tools(
     ):
         """Store a new strategy version (insert, version_seq auto-incremented) or update an existing one (_id supplied, re-embeds context + replaces payload)."""
         agent_id = _agent_id_from_token(token)
+        # Only a supplied owner is checked; an omitted one stays unset, as before.
+        owner = _verified_identity(token, agent_id, username, tool="strategy_store")[0] if username else None
         return await raw_fns["strategy_store"](
             name=name, context=context, _id=_id, tags=tags, entities=entities,
-            username=username, agent_id=agent_id, scope=scope,
+            username=owner, agent_id=agent_id, scope=scope,
             session_id=session_id, importance=importance, decay_rate=decay_rate,
             memory_type=memory_type,            
             payload=payload, schema_version=schema_version,
@@ -344,7 +396,7 @@ def build_memory_dispatch(
             query_embedding_model_id=query_model,
             agent_instructions=agent_instructions,
         )
-    return build_memory_tool_fns(service)
+    return {name: _guarded(fn) for name, fn in build_memory_tool_fns(service).items()}
 
 
 def get_memory_bedrock_toolspecs() -> List[Dict[str, Any]]:

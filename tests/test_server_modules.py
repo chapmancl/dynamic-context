@@ -576,7 +576,10 @@ class McpTokenVerifierTests(unittest.IsolatedAsyncioTestCase):
     async def test_auth_enabled_accepts_a_token_signed_with_the_stored_key(self):
         verifier, _ = self.make_verifier(strict=True)
         access = await verifier.verify_token(generate_jwt("tester", "key-1", KEY))
-        self.assertEqual((access.client_id, access.scopes, access.claims), ("key-1", ["read"], {"agent_name": "tester"}))
+        self.assertEqual(
+            (access.client_id, access.scopes, access.claims),
+            ("key-1", ["read"], {"agent_name": "tester", "username": "tester", "aliases": []}),
+        )
 
     async def test_auth_enabled_rejects_an_unsigned_rs256_token(self):
         verifier, _ = self.make_verifier(strict=True)
@@ -714,7 +717,7 @@ class VerifyRouteTests(unittest.TestCase):
         with self.make_client((True, stored)) as client:
             reply = client.post("/auth/verify", headers={"Authorization": "Bearer my-jwt"})
         self.assertEqual(reply.status_code, 200)
-        self.assertEqual(reply.json(), {"agent_key": "key-1", "agent_name": "tester", "scope": ["read"]})
+        self.assertEqual(reply.json(), {"agent_key": "key-1", "agent_name": "tester", "scope": ["read"], "aliases": []})
         self.assertNotIn(KEY, reply.text)
         self.assertNotIn("my-jwt", reply.text)
 

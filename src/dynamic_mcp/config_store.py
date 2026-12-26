@@ -40,8 +40,9 @@ class ConfigStore:
                 pvk = agent_rec.get("pvk")
                 decoded_payload = jwt.decode(token, pvk, algorithms=["HS256"])
                 agent_name = decoded_payload.get("agent_name")
-                if decoded_payload.get("revoked", False):
-                    logger.warning(f"Token for agent {agent_name}:{api_key} is revoked.")
+                # Revocation is authoritative only in the database record, never in the token.
+                if agent_rec.get("revoked", False):
+                    logger.warning(f"Agent {agent_name}:{api_key} is revoked.")
                     return (False, None)
                 agent_rec.pop("pvk")  # remove sensitive info
 

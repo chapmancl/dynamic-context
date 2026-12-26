@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from dynamic_mcp.remote_auth import MAX_CACHED, RemoteIdentityStore
 
 URL = "http://internal/auth/verify"
-IDENTITY = {"agent_key": "key-1", "agent_name": "tester", "scope": ["read", "llm:invoke"]}
+IDENTITY = {"agent_key": "key-1", "agent_name": "tester", "scope": ["read", "llm:invoke"], "aliases": []}
 TOKEN = "eyJhbGciOi.secret-claims.secret-signature"
 
 

@@ -20,6 +20,7 @@ from ..addon import resolve_module_class, validate_addon
 from ..bedrock_client import ServerBedrockClient
 from ..config_store import ConfigStore
 from ..mongo_token_verifier import MongoTokenVerifier
+from ..identity import IMPERSONATE_SCOPE, username_for
 from ..mongodb_client import set_query_capture_enabled
 from ..remote_auth import RemoteIdentityStore
 from .base import ToolModule
@@ -366,6 +367,7 @@ class DynamicMCPServer:
                 "agent_key": token["agent_key"],
                 "agent_name": token["agent_name"],
                 "scope": token.get("scope", ["read"]),
+                "aliases": list(token.get("aliases") or []),
             }
 
         @app.post("/vectorize")
@@ -432,6 +434,18 @@ class DynamicMCPServer:
                             status_code=400,
                             content={"status": "error", "error": f"{field} is required"},
                         )
+
+                # The username must be the caller's own name, or any name when the caller
+                # holds verified_impersonate (the webui). The rule lives in identity.username_for.
+                try:
+                    username = username_for(
+                        username,
+                        canonical=token.get("agent_name", ""),
+                        aliases=token.get("aliases") or [],
+                        impersonate=IMPERSONATE_SCOPE in (token.get("scope") or []),
+                    )
+                except PermissionError as error:
+                    return JSONResponse(status_code=403, content={"status": "error", "error": str(error)})
 
                 tool_name = body.get("tool_name", settings.TOOL_NAME)
                 prompt_name = body.get("prompt_name", "user_query")
