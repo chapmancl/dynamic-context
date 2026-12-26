@@ -58,7 +58,14 @@ def _gemini(settings):
     return GeminiConverseClient.from_settings(settings)
 
 
+def _none(settings):
+    # LLM_PROVIDER=none: no chat model. Embeddings, rerank and memory storage/recall still work;
+    # operations that need a model (memory reflect's summary) report that none is configured.
+    return None
+
+
 PROVIDERS: Dict[str, Provider] = {
+    "none": Provider(_none),
     "bedrock": Provider(_bedrock, cache_points=True),
     "grove": Provider(_grove, retry_callback=True),
     "openai": Provider(_openai),

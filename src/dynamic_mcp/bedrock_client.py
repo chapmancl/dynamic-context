@@ -121,6 +121,11 @@ class BedrockClient:
 
     async def _invoke_converse(self, converse_input: Dict[str, Any]) -> Dict[str, Any]:
         """Run the sync Converse client without blocking the loop or losing retry progress."""
+        if self.converse_client is None:
+            raise RuntimeError(
+                "No LLM is configured (LLM_PROVIDER=none). Set LLM_PROVIDER to a model provider "
+                "to use operations such as memory reflect."
+            )
         if not self.provider.retry_callback:
             return await asyncio.to_thread(self.converse_client.converse, **converse_input)
 

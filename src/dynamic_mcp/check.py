@@ -64,8 +64,14 @@ def check_settings(settings) -> Dict[str, Any]:
     from .converse_providers import PROVIDERS
 
     url = os.getenv("MONGO_URL") or ""
-    if any(mark in url for mark in ("://", "@", "/", "?")):
-        raise ValueError("MONGO_URL must be the cluster host only, for example cluster0.abcde.mongodb.net")
+    if url.startswith("mongodb://"):
+        if "@" in url:
+            raise ValueError("MONGO_URL must not contain credentials: set MONGO_USERNAME and MONGO_PASSWORD")
+    elif any(mark in url for mark in ("://", "@", "/", "?")):
+        raise ValueError(
+            "MONGO_URL must be the cluster host only, for example cluster0.abcde.mongodb.net, "
+            "or a mongodb:// URL such as mongodb://dellkvm:27017/?replicaSet=rs0"
+        )
     if settings.MONGO_AUTH not in ("password", "aws"):
         raise ValueError(f"MONGO_AUTH must be password or aws, not '{settings.MONGO_AUTH}'")
     if settings.LLM_PROVIDER.lower() not in PROVIDERS:
@@ -164,8 +170,9 @@ def check_mongodb(checker: Checker, settings) -> Dict[str, Any]:
         )
         if domain is None:
             notes.append(f"no tool config named '{settings.TOOL_NAME}': run dynamic-mcp setup --load-tools, or add yours")
+    query_enabled = "query" in (os.getenv("MCP_MODULES") or "query,memory,agent").split(",")
     missing = [name for name in SAMPLE_DATABASES if name not in names]
-    if missing:
+    if missing and query_enabled:
         notes.append(f"sample databases missing {missing}: the seeded tool domains need the Atlas sample dataset")
     if notes:
         raise Warn(f"connected {result}; " + "; ".join(notes))
@@ -186,6 +193,9 @@ def check_embedding(settings) -> Dict[str, Any]:
 
 def check_model(settings) -> Dict[str, str]:
     from .bedrock_client import ServerBedrockClient
+
+    if settings.LLM_PROVIDER.lower() == "none":
+        raise Warn("no LLM configured (LLM_PROVIDER=none): memory reflect is unavailable; embeddings and rerank still run")
 
     reply = asyncio.run(ServerBedrockClient(settings).invoke_converse_text("Reply with the single word OK."))
     return {"provider": settings.LLM_PROVIDER, "model": settings.LLM_MODEL_ID, "reply": reply.strip()[:40]}
