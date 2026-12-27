@@ -58,6 +58,12 @@ def _gemini(settings):
     return GeminiConverseClient.from_settings(settings)
 
 
+def _anthropic(settings):
+    from .anthropic_converse import AnthropicConverseClient
+
+    return AnthropicConverseClient.from_settings(settings)
+
+
 def _none(settings):
     # LLM_PROVIDER=none: no chat model. Embeddings, rerank and memory storage/recall still work;
     # operations that need a model (memory reflect's summary) report that none is configured.
@@ -71,6 +77,7 @@ PROVIDERS: Dict[str, Provider] = {
     "openai": Provider(_openai),
     "azure_openai": Provider(_azure_openai),
     "gemini": Provider(_gemini),
+    "anthropic": Provider(_anthropic, cache_points=True),
 }
 
 

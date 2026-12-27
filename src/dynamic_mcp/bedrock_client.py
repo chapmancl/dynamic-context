@@ -41,6 +41,7 @@ _MODEL_MAX_OUTPUT_TOKENS = {
     "fable-5": 128000,
     "opus-4-5": 64000,
     "sonnet-4-5": 64000,
+    "haiku-5-5": 128000,
     "haiku-4-5": 64000,
     "opus-4-1": 32000,
 }
