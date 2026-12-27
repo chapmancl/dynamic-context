@@ -97,6 +97,34 @@ class EmbeddingCheckTests(unittest.TestCase):
         )
 
 
+class ModelCheckTests(unittest.TestCase):
+    def check(self, **converse):
+        client = MagicMock()
+        client.converse = MagicMock(**converse)
+        with env(**BASE_ENV, LLM_PROVIDER="anthropic", LLM_MODEL_ID="m", LLM_PROVIDER_API_KEY="model-secret-key"):
+            with patch("dynamic_mcp.anthropic_converse.AnthropicConverseClient.from_settings", return_value=client):
+                return run_checker("model provider", lambda: check.check_model(Settings()))[1][0]
+
+    @staticmethod
+    def answer(*content):
+        return {"output": {"message": {"content": list(content)}}, "stopReason": "end_turn", "usage": {}}
+
+    def test_a_failed_model_call_fails_with_its_reason_and_without_the_key(self):
+        line = self.check(side_effect=RuntimeError("call failed [401]: bad key model-secret-key"))
+        self.assertEqual(line, "FAIL model provider: RuntimeError: call failed [401]: bad key ***")
+
+    def test_an_empty_reply_fails(self):
+        for content in ((), ({"text": "  "},)):
+            with self.subTest(content=content):
+                self.assertEqual(self.check(return_value=self.answer(*content)),
+                                 "FAIL model provider: RuntimeError: m returned no text")
+
+    def test_an_answer_passes(self):
+        line = self.check(return_value=self.answer({"text": "OK"}))
+        self.assertTrue(line.startswith("PASS model provider:"))
+        self.assertIn("'reply': 'OK'", line)
+
+
 def reply(status, body):
     return SimpleNamespace(status_code=status, json=lambda: body, raise_for_status=lambda: None)
 

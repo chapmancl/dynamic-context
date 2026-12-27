@@ -197,7 +197,9 @@ def check_model(settings) -> Dict[str, str]:
     if settings.LLM_PROVIDER.lower() == "none":
         raise Warn("no LLM configured (LLM_PROVIDER=none): memory reflect is unavailable; embeddings and rerank still run")
 
-    reply = asyncio.run(ServerBedrockClient(settings).invoke_converse_text("Reply with the single word OK."))
+    reply = asyncio.run(ServerBedrockClient(settings).converse_text("Reply with the single word OK."))
+    if not reply.strip():
+        raise RuntimeError(f"{settings.LLM_MODEL_ID} returned no text")
     return {"provider": settings.LLM_PROVIDER, "model": settings.LLM_MODEL_ID, "reply": reply.strip()[:40]}
 
 

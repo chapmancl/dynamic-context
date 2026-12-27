@@ -293,6 +293,15 @@ class BedrockClient:
             return None
         return None
 
+    async def converse_text(self, prompt: str) -> str:
+        """Send one user turn with no tools and return the reply text; a failed call raises."""
+        response = await self._invoke_converse({
+            "modelId": self.settings.LLM_MODEL_ID,
+            "messages": [{"role": "user", "content": [{"text": prompt}]}],
+        })
+        content = response.get("output", {}).get("message", {}).get("content", [])
+        return "".join(block["text"] for block in content if "text" in block)
+
     async def invoke_converse_text(self, prompt: str, system: Optional[str] = None) -> str:
         """Plain text invocation with no tool config — single user turn, returns the assistant text.
 
@@ -307,17 +316,8 @@ class BedrockClient:
         Returns:
             The assistant's response text, or an empty string on failure.
         """
-        converse_input: Dict[str, Any] = {
-            "modelId": self.settings.LLM_MODEL_ID,
-            "messages": [{"role": "user", "content": [{"text": prompt}]}],
-        }
         try:
-            response = await self._invoke_converse(converse_input)
-            text = ""
-            for block in response.get("output", {}).get("message", {}).get("content", []):
-                if "text" in block:
-                    text += block["text"]
-            return text
+            return await self.converse_text(prompt)
         except Exception as e:
             logger.warning(f"invoke_converse_text failed: {e}")
             return ""
